@@ -2520,3 +2520,70 @@ jobs:
         with:
           name: OnlyShare-Store-Logos
           path: winapp/store-logos/
+      - name: Package Microsoft Store MSIX
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Jab Microsoft Partner Center se Product Identity mile, sirf ye 3 lines update karein:
+          $IDENTITY_NAME     = "NBPROJECT.OnlyShare"
+          $PUBLISHER_ID      = "CN=NBPROJECT"
+          $PUBLISHER_DISPLAY = "NB PROJECT"
+          $APP_VERSION       = "1.0.0.0"
+
+          $stage = "winapp\msix-stage"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path "$stage\Assets" -Force | Out-Null
+
+          Copy-Item "winapp\out\OnlyShare.exe" "$stage\OnlyShare.exe" -Force
+          Copy-Item "winapp\store-logos\StoreLogo-50x50.png" "$stage\Assets\StoreLogo.png" -Force
+          Copy-Item "winapp\store-logos\Tile-150x150.png" "$stage\Assets\Square150x150Logo.png" -Force
+          Copy-Item "winapp\store-logos\AppList-44x44.png" "$stage\Assets\Square44x44Logo.png" -Force
+          Copy-Item "winapp\store-logos\Wide-310x150.png" "$stage\Assets\Wide310x150Logo.png" -Force
+
+          $manifestLines = @(
+            '<?xml version="1.0" encoding="utf-8"?>',
+            '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"',
+            '         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"',
+            '         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"',
+            '         IgnorableNamespaces="uap rescap">',
+            "  <Identity Name=`"$IDENTITY_NAME`" Publisher=`"$PUBLISHER_ID`" Version=`"$APP_VERSION`" ProcessorArchitecture=`"x64`" />",
+            '  <Properties>',
+            '    <DisplayName>Only Share</DisplayName>',
+            "    <PublisherDisplayName>$PUBLISHER_DISPLAY</PublisherDisplayName>",
+            '    <Logo>Assets\StoreLogo.png</Logo>',
+            '  </Properties>',
+            '  <Dependencies>',
+            '    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.22621.0" />',
+            '  </Dependencies>',
+            '  <Resources>',
+            '    <Resource Language="en-us" />',
+            '  </Resources>',
+            '  <Applications>',
+            '    <Application Id="OnlyShareApp" Executable="OnlyShare.exe" EntryPoint="Windows.FullTrustApplication">',
+            '      <uap:VisualElements DisplayName="Only Share" Description="Offline peer-to-peer file and text sharing between Windows PC and Android." BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">',
+            '        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />',
+            '      </uap:VisualElements>',
+            '    </Application>',
+            '  </Applications>',
+            '  <Capabilities>',
+            '    <Capability Name="internetClient" />',
+            '    <Capability Name="privateNetworkClientServer" />',
+            '    <rescap:Capability Name="runFullTrust" />',
+            '  </Capabilities>',
+            '</Package>'
+          )
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$stage\AppxManifest.xml"), ($manifestLines -join "`r`n"), $utf8NoBom)
+
+          $makeappx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $makeappx) { throw "makeappx.exe not found on runner" }
+
+          & $makeappx pack /d $stage /p "winapp\OnlyShare-Store.msix" /o
+
+      - name: Upload Microsoft Store MSIX Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnlyShare-Store-MSIX
+          path: winapp/OnlyShare-Store.msix
