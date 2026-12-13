@@ -1,0 +1,2374 @@
+name: Build Only Share Windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows.yml'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Windows Project and Transfer Engine
+        shell: bash
+        run: |
+          rm -rf winapp
+          mkdir -p winapp
+
+          cat << 'WIN_EOF' > winapp/OnlyShareWin.csproj
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>WinExe</OutputType>
+              <TargetFramework>net8.0-windows</TargetFramework>
+              <UseWPF>true</UseWPF>
+              <Nullable>disable</Nullable>
+              <ImplicitUsings>disable</ImplicitUsings>
+              <AssemblyName>OnlyShare</AssemblyName>
+              <Version>1.0.0</Version>
+              <Authors>NB PROJECT</Authors>
+              <Product>Only Share</Product>
+              <PublishSingleFile>true</PublishSingleFile>
+              <SelfContained>true</SelfContained>
+              <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+              <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+              <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+            </PropertyGroup>
+          </Project>
+          WIN_EOF
+
+          cat << 'WIN_EOF' > winapp/TransferEngine.cs
+          using System;
+          using System.Collections.Concurrent;
+          using System.Collections.Generic;
+          using System.IO;
+          using System.Linq;
+          using System.Net;
+          using System.Net.NetworkInformation;
+          using System.Net.Sockets;
+          using System.Text;
+          using System.Threading;
+          using System.Threading.Tasks;
+
+          namespace OnlyShareWin
+          {
+              public class PeerDevice
+              {
+                  public string Name { get; set; }
+                  public string Ip { get; set; }
+                  public DateTime LastSeen { get; set; }
+              }
+
+              public class FileItemInfo
+              {
+                  public string FullPath { get; set; }
+                  public string Name { get; set; }
+                  public long Size { get; set; }
+                  public string Mime { get; set; }
+              }
+
+              public class OfferInfo
+              {
+                  public string SenderName { get; set; }
+                  public bool IsText { get; set; }
+                  public string TextPreview { get; set; }
+                  public List<FileItemInfo> Files { get; set; } = new List<FileItemInfo>();
+                  public long TotalBytes { get; set; }
+              }
+
+              internal class PipeChunk
+              {
+                  public byte[] Data;
+                  public int Length;
+                  public bool IsEof;
+
+                  public PipeChunk(bool allocate)
+                  {
+                      Data = allocate ? new byte[TransferEngine.RAW_CHUNK] : null;
+                      IsEof = !allocate;
+                  }
+              }
+
+              public class TransferEngine : IDisposable
+              {
+                  public const int TCP_PORT = 8988;
+                  public const int UDP_PORT = 8989;
+                  public const int CANCEL_UDP_PORT = 8990;
+                  public const int RAW_CHUNK = 1024 * 1024;
+                  public const int PIPE_BUFFERS = 12;
+                  public const int SOCKET_BUFFER = 8 * 1024 * 1024;
+
+                  public string DeviceName { get; set; } = Environment.MachineName;
+
+                  public event Action<List<PeerDevice>> PeersUpdated;
+                  public event Action<string, bool> StatusChanged;
+                  public event Action<OfferInfo> IncomingOffer;
+                  public event Action<string, string> IncomingTextReceived;
+                  public event Action<string, List<FileItemInfo>> BatchStarted;
+                  public event Action<string, string, long, long, double> ProgressChanged;
+                  public event Action<string, string, long, double, string> FileCompleted;
+                  public event Action<string> TransferCancelled;
+
+                  private volatile bool _running = false;
+                  private volatile bool _udpRunning = false;
+                  private volatile bool _transferActive = false;
+                  private volatile bool _cancelLocal = false;
+                  private volatile bool _cancelRemote = false;
+
+                  private TcpListener _tcpServer;
+                  private UdpClient _udpClient;
+                  private UdpClient _cancelListener;
+                  private TcpClient _activeTcp;
+                  private string _remotePeerIp;
+
+                  private readonly object _offerLock = new object();
+                  private TaskCompletionSource<bool> _offerTcs;
+
+                  public string SaveFolder
+                  {
+                      get
+                      {
+                          string downloads = Path.Combine(
+                              Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                              "Downloads", "OnlyShare");
+                          Directory.CreateDirectory(downloads);
+                          return downloads;
+                      }
+                  }
+
+                  public void StartCancelListener()
+                  {
+                      if (_cancelListener != null) return;
+                      _running = true;
+                      new Thread(() =>
+                      {
+                          try
+                          {
+                              _cancelListener = CreateReusableUdp(CANCEL_UDP_PORT);
+                              IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                              while (_running && _cancelListener != null)
+                              {
+                                  try
+                                  {
+                                      byte[] data = _cancelListener.Receive(ref ep);
+                                      string msg = Encoding.UTF8.GetString(data);
+                                      if (msg == "ONLYSHARE_CANCEL")
+                                      {
+                                          _cancelRemote = true;
+                                          RespondToOffer(false);
+                                          ForceCloseActiveTcp();
+                                          TransferCancelled?.Invoke("Transfer cancelled by other device.");
+                                      }
+                                  }
+                                  catch (SocketException)
+                                  {
+                                      if (!_running) break;
+                                  }
+                              }
+                          }
+                          catch { }
+                      }) { IsBackground = true, Name = "OS-CancelListen" }.Start();
+                  }
+
+                  public void StartReceiveMode()
+                  {
+                      StopSessionKeepCancel();
+                      _running = true;
+                      _cancelLocal = false;
+                      _cancelRemote = false;
+                      StartCancelListener();
+                      StartTcpReceiverServer();
+                      StartUdpBeacon();
+                  }
+
+                  public void StartSendScanner()
+                  {
+                      StopSessionKeepCancel();
+                      _running = true;
+                      _cancelLocal = false;
+                      _cancelRemote = false;
+                      StartCancelListener();
+                      StartUdpScanner();
+                  }
+
+                  public void RespondToOffer(bool accepted)
+                  {
+                      lock (_offerLock)
+                      {
+                          _offerTcs?.TrySetResult(accepted);
+                      }
+                  }
+
+                  public void CancelActiveTransfer()
+                  {
+                      _cancelLocal = true;
+                      RespondToOffer(false);
+                      string targetIp = _remotePeerIp;
+                      Task.Run(() =>
+                      {
+                          if (!string.IsNullOrEmpty(targetIp))
+                          {
+                              try
+                              {
+                                  using (var ds = new UdpClient())
+                                  {
+                                      byte[] payload = Encoding.UTF8.GetBytes("ONLYSHARE_CANCEL");
+                                      for (int i = 0; i < 3; i++)
+                                          ds.Send(payload, payload.Length, targetIp, CANCEL_UDP_PORT);
+                                  }
+                              }
+                              catch { }
+                          }
+                          ForceCloseActiveTcp();
+                      });
+                  }
+
+                  public void StopSessionKeepCancel()
+                  {
+                      _udpRunning = false;
+                      try { _udpClient?.Close(); } catch { }
+                      _udpClient = null;
+                      try { _tcpServer?.Stop(); } catch { }
+                      _tcpServer = null;
+                      ForceCloseActiveTcp();
+                      _transferActive = false;
+                      _remotePeerIp = null;
+                  }
+
+                  public void Dispose()
+                  {
+                      _running = false;
+                      StopSessionKeepCancel();
+                      try { _cancelListener?.Close(); } catch { }
+                      _cancelListener = null;
+                  }
+
+                  private void ForceCloseActiveTcp()
+                  {
+                      var tcp = _activeTcp;
+                      _activeTcp = null;
+                      if (tcp == null) return;
+                      try { tcp.Client.LingerState = new LingerOption(true, 0); } catch { }
+                      try { tcp.Close(); } catch { }
+                  }
+
+                  private bool IsAlive() => _running && !_cancelLocal && !_cancelRemote;
+
+                  private static UdpClient CreateReusableUdp(int port)
+                  {
+                      var client = new UdpClient();
+                      client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                      client.ExclusiveAddressUse = false;
+                      client.EnableBroadcast = true;
+                      client.Client.Bind(new IPEndPoint(IPAddress.Any, port));
+                      client.Client.ReceiveTimeout = 400;
+                      return client;
+                  }
+
+                  private void StartUdpBeacon()
+                  {
+                      _udpRunning = true;
+                      new Thread(() =>
+                      {
+                          try
+                          {
+                              _udpClient = CreateReusableUdp(UDP_PORT);
+                              IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                              while (_udpRunning && _running)
+                              {
+                                  SendBeaconPackets(_udpClient);
+                                  try
+                                  {
+                                      byte[] rx = _udpClient.Receive(ref ep);
+                                      string msg = Encoding.UTF8.GetString(rx);
+                                      if (msg.StartsWith("ONLYSHARE_PROBE", StringComparison.Ordinal))
+                                      {
+                                          string ip = GetPrimaryLocalIp();
+                                          if (!string.IsNullOrEmpty(ip))
+                                          {
+                                              byte[] reply = Encoding.UTF8.GetBytes($"ONLYSHARE_HERE|{DeviceName}|{ip}");
+                                              _udpClient.Send(reply, reply.Length, ep);
+                                          }
+                                      }
+                                  }
+                                  catch (SocketException) { }
+                              }
+                          }
+                          catch { }
+                      }) { IsBackground = true, Name = "OS-UdpBeacon" }.Start();
+                  }
+
+                  private void SendBeaconPackets(UdpClient sock)
+                  {
+                      string ip = GetPrimaryLocalIp();
+                      if (string.IsNullOrEmpty(ip)) return;
+                      byte[] payload = Encoding.UTF8.GetBytes($"ONLYSHARE_HERE|{DeviceName}|{ip}");
+                      foreach (var addr in GetBroadcastAndGatewayTargets(ip))
+                      {
+                          try { sock.Send(payload, payload.Length, new IPEndPoint(addr, UDP_PORT)); } catch { }
+                      }
+                  }
+
+                  private void StartUdpScanner()
+                  {
+                      _udpRunning = true;
+                      new Thread(() =>
+                      {
+                          var found = new Dictionary<string, PeerDevice>();
+                          try
+                          {
+                              _udpClient = CreateReusableUdp(UDP_PORT);
+                              byte[] probe = Encoding.UTF8.GetBytes("ONLYSHARE_PROBE");
+                              IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+
+                              while (_udpRunning && _running)
+                              {
+                                  string myIp = GetPrimaryLocalIp();
+                                  foreach (var addr in GetBroadcastAndGatewayTargets(myIp))
+                                  {
+                                      try { _udpClient.Send(probe, probe.Length, new IPEndPoint(addr, UDP_PORT)); } catch { }
+                                  }
+
+                                  DateTime windowEnd = DateTime.UtcNow.AddMilliseconds(550);
+                                  while (DateTime.UtcNow < windowEnd && _udpRunning && _running)
+                                  {
+                                      try
+                                      {
+                                          byte[] rx = _udpClient.Receive(ref ep);
+                                          string msg = Encoding.UTF8.GetString(rx);
+                                          if (msg.StartsWith("ONLYSHARE_HERE|", StringComparison.Ordinal))
+                                          {
+                                              string[] parts = msg.Split('|');
+                                              string name = parts.Length > 1 ? parts[1] : "Only Share Device";
+                                              string ip = parts.Length > 2 ? parts[2] : ep.Address.ToString();
+                                              if (!string.IsNullOrEmpty(ip) && ip != myIp)
+                                              {
+                                                  found[ip] = new PeerDevice { Name = name, Ip = ip, LastSeen = DateTime.UtcNow };
+                                                  PeersUpdated?.Invoke(found.Values.ToList());
+                                              }
+                                          }
+                                      }
+                                      catch (SocketException) { }
+                                  }
+                              }
+                          }
+                          catch { }
+                      }) { IsBackground = true, Name = "OS-UdpScan" }.Start();
+                  }
+
+                  private void StartTcpReceiverServer()
+                  {
+                      new Thread(() =>
+                      {
+                          try
+                          {
+                              _tcpServer = new TcpListener(IPAddress.Any, TCP_PORT);
+                              _tcpServer.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                              _tcpServer.Server.ReceiveBufferSize = SOCKET_BUFFER;
+                              _tcpServer.Start();
+
+                              while (_running && _tcpServer != null)
+                              {
+                                  TcpClient client = _tcpServer.AcceptTcpClient();
+                                  if (_transferActive)
+                                  {
+                                      try { client.Close(); } catch { }
+                                      continue;
+                                  }
+                                  new Thread(() => HandleReceiverSession(client)) { IsBackground = true, Name = "OS-TcpRecv" }.Start();
+                              }
+                          }
+                          catch { }
+                      }) { IsBackground = true, Name = "OS-TcpAccept" }.Start();
+                  }
+
+                  private void TuneTcp(TcpClient c)
+                  {
+                      try { c.SendBufferSize = SOCKET_BUFFER; } catch { }
+                      try { c.ReceiveBufferSize = SOCKET_BUFFER; } catch { }
+                      try { c.NoDelay = false; } catch { }
+                  }
+
+                  private void HandleReceiverSession(TcpClient client)
+                  {
+                      if (_transferActive) { try { client.Close(); } catch { } return; }
+                      _transferActive = true;
+                      _activeTcp = client;
+                      _cancelLocal = false;
+                      _cancelRemote = false;
+
+                      string currentPartialPath = null;
+                      bool currentDone = false;
+
+                      try
+                      {
+                          TuneTcp(client);
+                          client.ReceiveTimeout = 65000;
+                          client.SendTimeout = 65000;
+                          if (client.Client.RemoteEndPoint is IPEndPoint rem) _remotePeerIp = rem.Address.ToString();
+
+                          NetworkStream ns = client.GetStream();
+                          string cmd = ReadJavaUtf(ns);
+
+                          if (cmd == "OFFER_TEXT")
+                          {
+                              string senderName = ReadJavaUtf(ns);
+                              string textMsg = ReadJavaUtf(ns);
+                              string preview = textMsg.Length > 120 ? textMsg.Substring(0, 120) + "..." : textMsg;
+
+                              bool accepted = WaitForUserOfferApproval(new OfferInfo
+                              {
+                                  SenderName = senderName,
+                                  IsText = true,
+                                  TextPreview = preview,
+                                  TotalBytes = Encoding.UTF8.GetByteCount(textMsg)
+                              });
+
+                              if (!accepted || !IsAlive())
+                              {
+                                  try { WriteJavaUtf(ns, "DECLINE"); ns.Flush(); } catch { }
+                                  return;
+                              }
+
+                              WriteJavaUtf(ns, "ACCEPT");
+                              ns.Flush();
+                              IncomingTextReceived?.Invoke(senderName, textMsg);
+                              return;
+                          }
+
+                          if (cmd != "OFFER") return;
+
+                          string sender = ReadJavaUtf(ns);
+                          int fileCount = ReadBigEndianInt(ns);
+                          if (fileCount <= 0 || fileCount > 500) return;
+
+                          var offer = new OfferInfo { SenderName = sender, IsText = false };
+                          for (int i = 0; i < fileCount; i++)
+                          {
+                              string name = ReadJavaUtf(ns);
+                              long size = ReadBigEndianLong(ns);
+                              string mime = ReadJavaUtf(ns);
+                              offer.Files.Add(new FileItemInfo { Name = name, Size = size, Mime = mime });
+                              offer.TotalBytes += size;
+                          }
+
+                          bool ok = WaitForUserOfferApproval(offer);
+                          if (!ok || !IsAlive())
+                          {
+                              try { WriteJavaUtf(ns, "DECLINE"); ns.Flush(); } catch { }
+                              return;
+                          }
+
+                          WriteJavaUtf(ns, "ACCEPT");
+                          ns.Flush();
+                          client.ReceiveTimeout = 25000;
+                          client.SendTimeout = 25000;
+
+                          BatchStarted?.Invoke("receive", offer.Files);
+
+                          foreach (var f in offer.Files)
+                          {
+                              if (!IsAlive()) break;
+                              currentDone = false;
+                              string safeName = SanitizeFileName(f.Name);
+                              string outPath = GetUniqueFilePath(SaveFolder, safeName);
+                              currentPartialPath = outPath;
+
+                              var sw = System.Diagnostics.Stopwatch.StartNew();
+                              ReceiveFilePipelined(ns, outPath, f.Name, f.Size);
+                              sw.Stop();
+
+                              if (IsAlive())
+                              {
+                                  currentDone = true;
+                                  currentPartialPath = null;
+                                  ns.WriteByte(1);
+                                  ns.Flush();
+
+                                  double sec = Math.Max(0.1, sw.Elapsed.TotalSeconds);
+                                  double avg = (f.Size / (1024.0 * 1024.0)) / sec;
+                                  FileCompleted?.Invoke("receive", f.Name, f.Size, avg, outPath);
+                              }
+                              else
+                              {
+                                  try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+                                  break;
+                              }
+                          }
+                      }
+                      catch (Exception ex)
+                      {
+                          if (!currentDone && !string.IsNullOrEmpty(currentPartialPath))
+                          {
+                              try { if (File.Exists(currentPartialPath)) File.Delete(currentPartialPath); } catch { }
+                          }
+                          if (IsAlive()) TransferCancelled?.Invoke("Transfer stopped: " + ex.Message);
+                      }
+                      finally
+                      {
+                          ForceCloseActiveTcp();
+                          _transferActive = false;
+                          _remotePeerIp = null;
+                      }
+                  }
+
+                  private bool WaitForUserOfferApproval(OfferInfo offer)
+                  {
+                      TaskCompletionSource<bool> tcs;
+                      lock (_offerLock)
+                      {
+                          tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                          _offerTcs = tcs;
+                      }
+                      IncomingOffer?.Invoke(offer);
+                      bool completed = tcs.Task.Wait(60000);
+                      return completed && tcs.Task.Result;
+                  }
+
+                  private void ReceiveFilePipelined(NetworkStream ns, string outPath, string fileName, long totalSize)
+                  {
+                      var freeQ = new BlockingCollection<PipeChunk>(PIPE_BUFFERS);
+                      var readyQ = new BlockingCollection<PipeChunk>(PIPE_BUFFERS + 1);
+                      for (int i = 0; i < PIPE_BUFFERS; i++) freeQ.Add(new PipeChunk(true));
+
+                      bool abort = false;
+                      Exception writerErr = null;
+
+                      Thread writer = new Thread(() =>
+                      {
+                          try
+                          {
+                              using (var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, RAW_CHUNK))
+                              {
+                                  while (!abort && IsAlive())
+                                  {
+                                      if (!readyQ.TryTake(out PipeChunk chunk, 200)) continue;
+                                      if (chunk.IsEof) break;
+                                      if (chunk.Length > 0) fs.Write(chunk.Data, 0, chunk.Length);
+                                      freeQ.TryAdd(chunk);
+                                  }
+                                  fs.Flush();
+                              }
+                          }
+                          catch (Exception ex)
+                          {
+                              writerErr = ex;
+                              abort = true;
+                          }
+                      }) { IsBackground = true, Name = "OS-DiskWriter" };
+                      writer.Start();
+
+                      long received = 0;
+                      long bytesSinceUi = 0;
+                      var uiTimer = System.Diagnostics.Stopwatch.StartNew();
+
+                      try
+                      {
+                          while (received < totalSize && IsAlive() && !abort)
+                          {
+                              PipeChunk chunk = null;
+                              while (chunk == null && IsAlive() && !abort)
+                              {
+                                  if (writerErr != null) break;
+                                  freeQ.TryTake(out chunk, 150);
+                              }
+                              if (chunk == null || abort) break;
+
+                              int targetFill = (int)Math.Min(RAW_CHUNK, totalSize - received);
+                              int filled = 0;
+                              while (filled < targetFill && IsAlive() && !abort)
+                              {
+                                  int r = ns.Read(chunk.Data, filled, targetFill - filled);
+                                  if (r <= 0) throw new IOException("Sender disconnected.");
+                                  filled += r;
+                                  received += r;
+                                  bytesSinceUi += r;
+
+                                  if (uiTimer.ElapsedMilliseconds >= 250)
+                                  {
+                                      double sec = uiTimer.Elapsed.TotalSeconds;
+                                      double speed = (bytesSinceUi / (1024.0 * 1024.0)) / Math.Max(0.05, sec);
+                                      ProgressChanged?.Invoke("receive", fileName, received, totalSize, speed);
+                                      uiTimer.Restart();
+                                      bytesSinceUi = 0;
+                                  }
+                              }
+                              chunk.Length = filled;
+                              chunk.IsEof = false;
+                              while (IsAlive() && !abort)
+                              {
+                                  if (readyQ.TryAdd(chunk, 150)) break;
+                              }
+                          }
+
+                          var eof = new PipeChunk(false);
+                          while (IsAlive() && !abort)
+                          {
+                              if (readyQ.TryAdd(eof, 150)) break;
+                          }
+                          writer.Join(5000);
+                      }
+                      catch
+                      {
+                          abort = true;
+                          writer.Join(1000);
+                          throw;
+                      }
+                      finally
+                      {
+                          if (!IsAlive()) abort = true;
+                      }
+
+                      if (writerErr != null) throw writerErr;
+                      if (received < totalSize && IsAlive()) throw new IOException("Incomplete file received.");
+                  }
+
+                  public void SendFilesToIp(string targetIp, List<FileItemInfo> files)
+                  {
+                      if (files == null || files.Count == 0) return;
+                      _cancelLocal = false;
+                      _cancelRemote = false;
+
+                      new Thread(() =>
+                      {
+                          TcpClient client = ConnectWithRetry(targetIp);
+                          if (client == null)
+                          {
+                              StatusChanged?.Invoke("Could not connect. Ensure Receive is open on the other device.", true);
+                              return;
+                          }
+                          ExecuteSenderSession(client, files, null);
+                      }) { IsBackground = true, Name = "OS-TcpSend" }.Start();
+                  }
+
+                  public void SendTextToIp(string targetIp, string textMessage)
+                  {
+                      if (string.IsNullOrWhiteSpace(textMessage)) return;
+                      _cancelLocal = false;
+                      _cancelRemote = false;
+
+                      new Thread(() =>
+                      {
+                          TcpClient client = ConnectWithRetry(targetIp);
+                          if (client == null)
+                          {
+                              StatusChanged?.Invoke("Could not connect. Ensure Receive is open on the other device.", true);
+                              return;
+                          }
+                          ExecuteSenderSession(client, null, textMessage.Trim());
+                      }) { IsBackground = true, Name = "OS-TcpSendText" }.Start();
+                  }
+
+                  private TcpClient ConnectWithRetry(string targetIp)
+                  {
+                      for (int attempt = 0; attempt < 4 && IsAlive(); attempt++)
+                      {
+                          TcpClient c = null;
+                          try
+                          {
+                              c = new TcpClient();
+                              TuneTcp(c);
+                              var ar = c.BeginConnect(targetIp, TCP_PORT, null, null);
+                              if (ar.AsyncWaitHandle.WaitOne(3500))
+                              {
+                                  c.EndConnect(ar);
+                                  return c;
+                              }
+                              c.Close();
+                          }
+                          catch
+                          {
+                              try { c?.Close(); } catch { }
+                              Thread.Sleep(300);
+                          }
+                      }
+                      return null;
+                  }
+
+                  private void ExecuteSenderSession(TcpClient client, List<FileItemInfo> files, string textMsg)
+                  {
+                      if (_transferActive) { try { client.Close(); } catch { } return; }
+                      _transferActive = true;
+                      _activeTcp = client;
+                      if (client.Client.RemoteEndPoint is IPEndPoint rem) _remotePeerIp = rem.Address.ToString();
+
+                      try
+                      {
+                          TuneTcp(client);
+                          client.ReceiveTimeout = 65000;
+                          client.SendTimeout = 65000;
+                          NetworkStream ns = client.GetStream();
+
+                          if (!string.IsNullOrEmpty(textMsg))
+                          {
+                              WriteJavaUtf(ns, "OFFER_TEXT");
+                              WriteJavaUtf(ns, DeviceName);
+                              WriteJavaUtf(ns, textMsg);
+                              ns.Flush();
+                              StatusChanged?.Invoke("Text sent! Waiting for receiver to tap Accept...", false);
+                              string r = ReadJavaUtf(ns);
+                              if (r == "ACCEPT") FileCompleted?.Invoke("send", "__TEXT_SENT__", textMsg.Length, 0, "");
+                              else TransferCancelled?.Invoke("Receiver declined the text.");
+                              return;
+                          }
+
+                          WriteJavaUtf(ns, "OFFER");
+                          WriteJavaUtf(ns, DeviceName);
+                          WriteBigEndianInt(ns, files.Count);
+                          foreach (var item in files)
+                          {
+                              WriteJavaUtf(ns, item.Name);
+                              WriteBigEndianLong(ns, item.Size);
+                              WriteJavaUtf(ns, item.Mime ?? "application/octet-stream");
+                          }
+                          ns.Flush();
+
+                          StatusChanged?.Invoke("Request sent! Waiting for receiver to tap Accept...", false);
+
+                          string reply = ReadJavaUtf(ns);
+                          if (reply != "ACCEPT")
+                          {
+                              TransferCancelled?.Invoke("Receiver declined the transfer.");
+                              return;
+                          }
+
+                          client.ReceiveTimeout = 25000;
+                          client.SendTimeout = 25000;
+                          BatchStarted?.Invoke("send", files);
+
+                          foreach (var item in files)
+                          {
+                              if (!IsAlive()) break;
+                              var sw = System.Diagnostics.Stopwatch.StartNew();
+                              SendFilePipelined(ns, item);
+                              sw.Stop();
+
+                              if (IsAlive())
+                              {
+                                  int ack = ns.ReadByte();
+                                  if (ack == -1) throw new IOException("Receiver closed before confirmation.");
+                                  double sec = Math.Max(0.1, sw.Elapsed.TotalSeconds);
+                                  double avg = (item.Size / (1024.0 * 1024.0)) / sec;
+                                  FileCompleted?.Invoke("send", item.Name, item.Size, avg, item.FullPath);
+                              }
+                          }
+                      }
+                      catch (Exception ex)
+                      {
+                          if (IsAlive()) TransferCancelled?.Invoke("Transfer stopped: " + ex.Message);
+                      }
+                      finally
+                      {
+                          ForceCloseActiveTcp();
+                          _transferActive = false;
+                          _remotePeerIp = null;
+                      }
+                  }
+
+                  private void SendFilePipelined(NetworkStream ns, FileItemInfo item)
+                  {
+                      var freeQ = new BlockingCollection<PipeChunk>(PIPE_BUFFERS);
+                      var readyQ = new BlockingCollection<PipeChunk>(PIPE_BUFFERS + 1);
+                      for (int i = 0; i < PIPE_BUFFERS; i++) freeQ.Add(new PipeChunk(true));
+
+                      bool abort = false;
+                      Exception readerErr = null;
+
+                      Thread reader = new Thread(() =>
+                      {
+                          try
+                          {
+                              using (var fs = new FileStream(item.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, RAW_CHUNK))
+                              {
+                                  long rem = item.Size;
+                                  while (rem > 0 && IsAlive() && !abort)
+                                  {
+                                      if (!freeQ.TryTake(out PipeChunk chunk, 150)) continue;
+                                      int want = (int)Math.Min(RAW_CHUNK, rem);
+                                      int filled = 0;
+                                      while (filled < want && IsAlive() && !abort)
+                                      {
+                                          int r = fs.Read(chunk.Data, filled, want - filled);
+                                          if (r <= 0) break;
+                                          filled += r;
+                                      }
+                                      if (filled <= 0) break;
+                                      chunk.Length = filled;
+                                      chunk.IsEof = false;
+                                      rem -= filled;
+                                      while (IsAlive() && !abort)
+                                      {
+                                          if (readyQ.TryAdd(chunk, 150)) break;
+                                      }
+                                  }
+                                  var eof = new PipeChunk(false);
+                                  while (IsAlive() && !abort)
+                                  {
+                                      if (readyQ.TryAdd(eof, 150)) break;
+                                  }
+                              }
+                          }
+                          catch (Exception ex)
+                          {
+                              readerErr = ex;
+                              abort = true;
+                          }
+                      }) { IsBackground = true, Name = "OS-DiskReader" };
+                      reader.Start();
+
+                      long sent = 0;
+                      long bytesSinceUi = 0;
+                      var uiTimer = System.Diagnostics.Stopwatch.StartNew();
+
+                      try
+                      {
+                          while (sent < item.Size && IsAlive() && !abort)
+                          {
+                              if (!readyQ.TryTake(out PipeChunk chunk, 150))
+                              {
+                                  if (readerErr != null) break;
+                                  continue;
+                              }
+                              if (chunk.IsEof) break;
+
+                              ns.Write(chunk.Data, 0, chunk.Length);
+                              sent += chunk.Length;
+                              bytesSinceUi += chunk.Length;
+                              freeQ.TryAdd(chunk);
+
+                              if (uiTimer.ElapsedMilliseconds >= 250)
+                              {
+                                  double sec = uiTimer.Elapsed.TotalSeconds;
+                                  double speed = (bytesSinceUi / (1024.0 * 1024.0)) / Math.Max(0.05, sec);
+                                  ProgressChanged?.Invoke("send", item.Name, sent, item.Size, speed);
+                                  uiTimer.Restart();
+                                  bytesSinceUi = 0;
+                              }
+                          }
+                          ns.Flush();
+                      }
+                      catch
+                      {
+                          abort = true;
+                          throw;
+                      }
+                      finally
+                      {
+                          abort = true;
+                          reader.Join(1000);
+                      }
+
+                      if (readerErr != null) throw readerErr;
+                  }
+
+                  // JAVA-COMPATIBLE BIG-ENDIAN BINARY PROTOCOL HELPERS
+                  private static byte[] ReadExact(Stream s, int count)
+                  {
+                      byte[] buf = new byte[count];
+                      int off = 0;
+                      while (off < count)
+                      {
+                          int r = s.Read(buf, off, count - off);
+                          if (r <= 0) throw new EndOfStreamException("Connection closed.");
+                          off += r;
+                      }
+                      return buf;
+                  }
+
+                  private static void WriteJavaUtf(Stream s, string value)
+                  {
+                      byte[] bytes = Encoding.UTF8.GetBytes(value ?? "");
+                      byte[] len = { (byte)((bytes.Length >> 8) & 0xFF), (byte)(bytes.Length & 0xFF) };
+                      s.Write(len, 0, 2);
+                      if (bytes.Length > 0) s.Write(bytes, 0, bytes.Length);
+                  }
+
+                  private static string ReadJavaUtf(Stream s)
+                  {
+                      byte[] lenBuf = ReadExact(s, 2);
+                      int len = (lenBuf[0] << 8) | lenBuf[1];
+                      if (len == 0) return "";
+                      return Encoding.UTF8.GetString(ReadExact(s, len));
+                  }
+
+                  private static void WriteBigEndianInt(Stream s, int v)
+                  {
+                      byte[] b = { (byte)((v >> 24) & 0xFF), (byte)((v >> 16) & 0xFF), (byte)((v >> 8) & 0xFF), (byte)(v & 0xFF) };
+                      s.Write(b, 0, 4);
+                  }
+
+                  private static int ReadBigEndianInt(Stream s)
+                  {
+                      byte[] b = ReadExact(s, 4);
+                      return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+                  }
+
+                  private static void WriteBigEndianLong(Stream s, long v)
+                  {
+                      byte[] b = new byte[8];
+                      for (int i = 7; i >= 0; i--) { b[i] = (byte)(v & 0xFF); v >>= 8; }
+                      s.Write(b, 0, 8);
+                  }
+
+                  private static long ReadBigEndianLong(Stream s)
+                  {
+                      byte[] b = ReadExact(s, 8);
+                      long v = 0;
+                      for (int i = 0; i < 8; i++) v = (v << 8) | b[i];
+                      return v;
+                  }
+
+                  // NETWORK & FILE HELPERS
+                  public static string GetPrimaryLocalIp()
+                  {
+                      string wifiIp = null, ethIp = null, otherIp = null;
+                      try
+                      {
+                          foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                          {
+                              if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                              if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                                  ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                              string desc = (ni.Name + " " + ni.Description).ToLowerInvariant();
+                              if (desc.Contains("virtual") || desc.Contains("vethernet") || desc.Contains("wsl") ||
+                                  desc.Contains("vmware") || desc.Contains("hyper-v") || desc.Contains("docker")) continue;
+
+                              foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                              {
+                                  if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                                  string ip = ua.Address.ToString();
+                                  if (ip.StartsWith("169.254.") || ip.StartsWith("127.")) continue;
+                                  if (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) wifiIp = ip;
+                                  else if (ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet) ethIp = ip;
+                                  else otherIp ??= ip;
+                              }
+                          }
+                      }
+                      catch { }
+                      return wifiIp ?? ethIp ?? otherIp ?? "";
+                  }
+
+                  private static List<IPAddress> GetBroadcastAndGatewayTargets(string myIp)
+                  {
+                      var targets = new List<IPAddress>();
+                      try
+                      {
+                          foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                          {
+                              if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                              if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                                  ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                              var props = ni.GetIPProperties();
+                              foreach (var gw in props.GatewayAddresses)
+                              {
+                                  if (gw.Address.AddressFamily == AddressFamily.InterNetwork)
+                                      targets.Add(gw.Address);
+                              }
+                              foreach (var ua in props.UnicastAddresses)
+                              {
+                                  if (ua.Address.AddressFamily != AddressFamily.InterNetwork || ua.IPv4Mask == null) continue;
+                                  byte[] ipB = ua.Address.GetAddressBytes();
+                                  byte[] maskB = ua.IPv4Mask.GetAddressBytes();
+                                  if (ipB.Length == 4 && maskB.Length == 4)
+                                  {
+                                      byte[] bc = new byte[4];
+                                      for (int i = 0; i < 4; i++) bc[i] = (byte)(ipB[i] | (~maskB[i] & 0xFF));
+                                      targets.Add(new IPAddress(bc));
+                                  }
+                              }
+                          }
+                      }
+                      catch { }
+                      if (!string.IsNullOrEmpty(myIp) && myIp.Contains('.'))
+                      {
+                          string gwGuess = myIp.Substring(0, myIp.LastIndexOf('.') + 1) + "1";
+                          if (IPAddress.TryParse(gwGuess, out var gwAddr)) targets.Add(gwAddr);
+                      }
+                      targets.Add(IPAddress.Broadcast);
+                      return targets.Distinct().ToList();
+                  }
+
+                  private static string SanitizeFileName(string name)
+                  {
+                      if (string.IsNullOrWhiteSpace(name)) return "file_" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                      foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+                      return name;
+                  }
+
+                  private static string GetUniqueFilePath(string dir, string name)
+                  {
+                      string path = Path.Combine(dir, name);
+                      if (!File.Exists(path)) return path;
+                      string baseName = Path.GetFileNameWithoutExtension(name);
+                      string ext = Path.GetExtension(name);
+                      int n = 1;
+                      while (File.Exists(path))
+                      {
+                          path = Path.Combine(dir, $"{baseName} ({n++}){ext}");
+                      }
+                      return path;
+                  }
+
+                  public static string FormatBytes(long b)
+                  {
+                      if (b <= 0) return "0 B";
+                      string[] u = { "B", "KB", "MB", "GB", "TB" };
+                      int i = 0; double v = b;
+                      while (v >= 1024 && i < u.Length - 1) { v /= 1024.0; i++; }
+                      return v.ToString(i >= 2 ? "0.0" : "0") + " " + u[i];
+                  }
+              }
+          }
+          WIN_EOF
+      - name: Setup WPF UI and Build Windows EXE
+        shell: bash
+        run: |
+          cat << 'WIN_EOF' > winapp/App.xaml
+          <Application x:Class="OnlyShareWin.App"
+                       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                       StartupUri="MainWindow.xaml">
+              <Application.Resources>
+                  <Style x:Key="ModernBtn" TargetType="Button">
+                      <Setter Property="Foreground" Value="White"/>
+                      <Setter Property="FontWeight" Value="Bold"/>
+                      <Setter Property="FontSize" Value="13.5"/>
+                      <Setter Property="Padding" Value="16,10"/>
+                      <Setter Property="Cursor" Value="Hand"/>
+                      <Setter Property="BorderThickness" Value="0"/>
+                      <Setter Property="Template">
+                          <Setter.Value>
+                              <ControlTemplate TargetType="Button">
+                                  <Border x:Name="bd"
+                                          Background="{TemplateBinding Background}"
+                                          BorderBrush="{TemplateBinding BorderBrush}"
+                                          BorderThickness="{TemplateBinding BorderThickness}"
+                                          CornerRadius="12"
+                                          Padding="{TemplateBinding Padding}">
+                                      <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                  </Border>
+                                  <ControlTemplate.Triggers>
+                                      <Trigger Property="IsMouseOver" Value="True">
+                                          <Setter TargetName="bd" Property="Opacity" Value="0.9"/>
+                                      </Trigger>
+                                      <Trigger Property="IsPressed" Value="True">
+                                          <Setter TargetName="bd" Property="Opacity" Value="0.78"/>
+                                      </Trigger>
+                                      <Trigger Property="IsEnabled" Value="False">
+                                          <Setter TargetName="bd" Property="Opacity" Value="0.42"/>
+                                      </Trigger>
+                                  </ControlTemplate.Triggers>
+                              </ControlTemplate>
+                          </Setter.Value>
+                      </Setter>
+                  </Style>
+              </Application.Resources>
+          </Application>
+          WIN_EOF
+
+          cat << 'WIN_EOF' > winapp/App.xaml.cs
+          using System.Windows;
+
+          namespace OnlyShareWin
+          {
+              public partial class App : Application
+              {
+              }
+          }
+          WIN_EOF
+
+          cat << 'WIN_EOF' > winapp/MainWindow.xaml
+          <Window x:Class="OnlyShareWin.MainWindow"
+                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  Title="Only Share"
+                  Width="940" Height="650"
+                  MinWidth="780" MinHeight="560"
+                  WindowStartupLocation="CenterScreen"
+                  AllowDrop="True"
+                  Drop="OnWindowDrop"
+                  DragOver="OnWindowDragOver"
+                  Closing="OnWindowClosing"
+                  Background="{DynamicResource BgBrush}">
+              <Window.Resources>
+                  <SolidColorBrush x:Key="BgBrush" Color="#F2F6FB"/>
+                  <SolidColorBrush x:Key="BarBrush" Color="#FFFFFF"/>
+                  <SolidColorBrush x:Key="CardBrush" Color="#FFFFFF"/>
+                  <SolidColorBrush x:Key="WellBrush" Color="#EEF3FA"/>
+                  <SolidColorBrush x:Key="BorderBrushTheme" Color="#DCE5F0"/>
+                  <SolidColorBrush x:Key="TextBrush" Color="#0F172A"/>
+                  <SolidColorBrush x:Key="MutedBrush" Color="#64748B"/>
+                  <SolidColorBrush x:Key="AccentBrush" Color="#0284C7"/>
+                  <SolidColorBrush x:Key="AccentSoftBrush" Color="#E0F2FE"/>
+                  <SolidColorBrush x:Key="GreenBrush" Color="#059669"/>
+                  <SolidColorBrush x:Key="GreenSoftBrush" Color="#DCFCE7"/>
+              </Window.Resources>
+
+              <Grid>
+                  <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="*"/>
+                  </Grid.RowDefinitions>
+
+                  <!-- TOP APP BAR -->
+                  <Border Grid.Row="0" Background="{DynamicResource BarBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="0,0,0,1" Padding="20,12">
+                      <Grid>
+                          <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="Auto"/>
+                              <ColumnDefinition Width="*"/>
+                              <ColumnDefinition Width="Auto"/>
+                          </Grid.ColumnDefinitions>
+
+                          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                              <Border Width="38" Height="38" CornerRadius="11" Background="{DynamicResource AccentSoftBrush}" Margin="0,0,12,0">
+                                  <TextBlock Text="OS" FontWeight="Black" FontSize="15" Foreground="{DynamicResource AccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                              </Border>
+                              <StackPanel VerticalAlignment="Center">
+                                  <TextBlock Text="Only Share" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource TextBrush}"/>
+                                  <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                      <Ellipse Width="7" Height="7" Fill="#10B981" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                      <TextBlock x:Name="TxtHeaderDevice" Text="Windows PC" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                      <TextBlock Text="  •  " FontSize="11.5" Foreground="{DynamicResource MutedBrush}"/>
+                                      <TextBlock x:Name="TxtHeaderIp" Text="Detecting IP..." FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
+                                  </StackPanel>
+                              </StackPanel>
+                          </StackPanel>
+
+                          <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                              <Button x:Name="BtnNavHome" Content="Home" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentSoftBrush}" Foreground="{DynamicResource AccentBrush}" Margin="0,0,8,0" Click="OnNavHome"/>
+                              <Button x:Name="BtnNavHistory" Content="History" Style="{StaticResource ModernBtn}" Background="Transparent" Foreground="{DynamicResource MutedBrush}" Margin="0,0,8,0" Click="OnNavHistory"/>
+                              <Button x:Name="BtnNavSettings" Content="Settings" Style="{StaticResource ModernBtn}" Background="Transparent" Foreground="{DynamicResource MutedBrush}" Click="OnNavSettings"/>
+                          </StackPanel>
+                      </Grid>
+                  </Border>
+
+                  <!-- MAIN CONTENT VIEWPORT -->
+                  <Grid Grid.Row="1" Margin="22,18">
+
+                      <!-- SCREEN 1: HOME -->
+                      <Grid x:Name="PanelHome" Visibility="Visible">
+                          <Grid.RowDefinitions>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="*"/>
+                          </Grid.RowDefinitions>
+
+                          <Grid Grid.Row="0" Margin="0,0,0,16">
+                              <Grid.ColumnDefinitions>
+                                  <ColumnDefinition Width="*"/>
+                                  <ColumnDefinition Width="16"/>
+                                  <ColumnDefinition Width="*"/>
+                              </Grid.ColumnDefinitions>
+
+                              <!-- SEND CARD -->
+                              <Button Grid.Column="0" Height="156" Style="{StaticResource ModernBtn}" Padding="0" Click="OnOpenSend">
+                                  <Button.Background>
+                                      <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                          <GradientStop Color="#38BDF8" Offset="0"/>
+                                          <GradientStop Color="#0284C7" Offset="0.55"/>
+                                          <GradientStop Color="#1D4ED8" Offset="1"/>
+                                      </LinearGradientBrush>
+                                  </Button.Background>
+                                  <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                                      <TextBlock Text="↑  Send Files" FontSize="24" FontWeight="Black" Foreground="White" HorizontalAlignment="Center"/>
+                                      <TextBlock Text="Drag &amp; drop files or pick from PC" FontSize="12.5" Foreground="#E0F2FE" Margin="0,6,0,0" HorizontalAlignment="Center"/>
+                                  </StackPanel>
+                              </Button>
+
+                              <!-- RECEIVE CARD -->
+                              <Button Grid.Column="2" Height="156" Style="{StaticResource ModernBtn}" Padding="0" Click="OnOpenReceive">
+                                  <Button.Background>
+                                      <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                          <GradientStop Color="#34D399" Offset="0"/>
+                                          <GradientStop Color="#059669" Offset="0.55"/>
+                                          <GradientStop Color="#065F46" Offset="1"/>
+                                      </LinearGradientBrush>
+                                  </Button.Background>
+                                  <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                                      <TextBlock Text="↓  Receive Files" FontSize="24" FontWeight="Black" Foreground="White" HorizontalAlignment="Center"/>
+                                      <TextBlock Text="Make PC visible on Android radar" FontSize="12.5" Foreground="#DCFCE7" Margin="0,6,0,0" HorizontalAlignment="Center"/>
+                                  </StackPanel>
+                              </Button>
+                          </Grid>
+
+                          <!-- QUICK ACTIONS -->
+                          <Border Grid.Row="1" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="14" Margin="0,0,0,16">
+                              <Grid>
+                                  <Grid.ColumnDefinitions>
+                                      <ColumnDefinition Width="*"/>
+                                      <ColumnDefinition Width="Auto"/>
+                                  </Grid.ColumnDefinitions>
+                                  <StackPanel VerticalAlignment="Center">
+                                      <TextBlock Text="Quick Tip: Drag &amp; drop any file anywhere on this window to send" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"/>
+                                      <TextBlock Text="Connect PC and Android phone to the same Wi-Fi or Phone Hotspot for direct high-speed transfer." FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,3,0,0"/>
+                                  </StackPanel>
+                                  <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                      <Button Content="Beam Text / Link" Style="{StaticResource ModernBtn}" Background="#D97706" Margin="12,0,8,0" Click="OnOpenTextBeam"/>
+                                      <Button Content="Downloads Folder" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" Click="OnOpenSaveFolder"/>
+                                  </StackPanel>
+                              </Grid>
+                          </Border>
+
+                          <!-- RECENT TRANSFERS -->
+                          <Border Grid.Row="2" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16">
+                              <Grid>
+                                  <Grid.RowDefinitions>
+                                      <RowDefinition Height="Auto"/>
+                                      <RowDefinition Height="*"/>
+                                  </Grid.RowDefinitions>
+                                  <TextBlock Text="RECENT TRANSFERS" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,10"/>
+                                  <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                                      <StackPanel x:Name="HomeRecentList"/>
+                                  </ScrollViewer>
+                              </Grid>
+                          </Border>
+                      </Grid>
+
+                      <!-- SCREEN 2: SEND (FILES + NEARBY DEVICES) -->
+                      <Grid x:Name="PanelSend" Visibility="Collapsed">
+                          <Grid.RowDefinitions>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="*"/>
+                          </Grid.RowDefinitions>
+
+                          <DockPanel Grid.Row="0" Margin="0,0,0,14">
+                              <Button Content="← Back" Style="{StaticResource ModernBtn}" Background="{DynamicResource CardBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" DockPanel.Dock="Left" Click="OnLeaveSessionToHome"/>
+                              <TextBlock x:Name="TxtSendHeader" Text="Send Files" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                              <Button Content="Rescan Devices" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentSoftBrush}" Foreground="{DynamicResource AccentBrush}" DockPanel.Dock="Right" HorizontalAlignment="Right" Click="OnRescanPeers"/>
+                          </DockPanel>
+
+                          <Grid Grid.Row="1">
+                              <Grid.ColumnDefinitions>
+                                  <ColumnDefinition Width="1.15*"/>
+                                  <ColumnDefinition Width="16"/>
+                                  <ColumnDefinition Width="1*"/>
+                              </Grid.ColumnDefinitions>
+
+                              <!-- LEFT: SELECTED QUEUE -->
+                              <Border Grid.Column="0" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16">
+                                  <Grid>
+                                      <Grid.RowDefinitions>
+                                          <RowDefinition Height="Auto"/>
+                                          <RowDefinition Height="*"/>
+                                          <RowDefinition Height="Auto"/>
+                                      </Grid.RowDefinitions>
+                                      <DockPanel Grid.Row="0" Margin="0,0,0,10">
+                                          <TextBlock x:Name="TxtQueueSummary" Text="SELECTED FILES (0)" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                          <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                                              <Button Content="+ Add Files" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentBrush}" Padding="12,7" FontSize="12.5" Margin="0,0,6,0" Click="OnPickFiles"/>
+                                              <Button Content="Clear" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="#EF4444" Padding="12,7" FontSize="12.5" Click="OnClearQueue"/>
+                                          </StackPanel>
+                                      </DockPanel>
+                                      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                                          <StackPanel x:Name="SendQueueList"/>
+                                      </ScrollViewer>
+                                      <Border Grid.Row="2" Background="{DynamicResource WellBrush}" CornerRadius="10" Padding="10" Margin="0,10,0,0">
+                                          <TextBlock x:Name="TxtSendStatus" Text="Open Only Share → Receive on your Android phone. It will appear on the right." FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" TextWrapping="Wrap"/>
+                                      </Border>
+                                  </Grid>
+                              </Border>
+
+                              <!-- RIGHT: NEARBY RADAR + DIRECT IP -->
+                              <Border Grid.Column="2" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16">
+                                  <Grid>
+                                      <Grid.RowDefinitions>
+                                          <RowDefinition Height="Auto"/>
+                                          <RowDefinition Height="*"/>
+                                          <RowDefinition Height="Auto"/>
+                                      </Grid.RowDefinitions>
+                                      <DockPanel Grid.Row="0" Margin="0,0,0,10">
+                                          <TextBlock Text="NEARBY DEVICES" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                          <Border DockPanel.Dock="Right" HorizontalAlignment="Right" Background="{DynamicResource GreenSoftBrush}" CornerRadius="10" Padding="9,3">
+                                              <TextBlock x:Name="TxtPeerCount" Text="Scanning..." FontSize="11" FontWeight="Bold" Foreground="{DynamicResource GreenBrush}"/>
+                                          </Border>
+                                      </DockPanel>
+
+                                      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                                          <StackPanel x:Name="PeersListPanel"/>
+                                      </ScrollViewer>
+
+                                      <!-- MANUAL IP FALLBACK (USEFUL IF WINDOWS FIREWALL BLOCKS UDP) -->
+                                      <Border Grid.Row="2" Background="{DynamicResource WellBrush}" CornerRadius="12" Padding="10" Margin="0,10,0,0">
+                                          <StackPanel>
+                                              <TextBlock Text="Direct IP Connect (optional)" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,6"/>
+                                              <Grid>
+                                                  <Grid.ColumnDefinitions>
+                                                      <ColumnDefinition Width="*"/>
+                                                      <ColumnDefinition Width="Auto"/>
+                                                  </Grid.ColumnDefinitions>
+                                                  <TextBox x:Name="TxtManualIp" Height="36" VerticalContentAlignment="Center" Padding="10,0" Background="{DynamicResource CardBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" FontSize="13"/>
+                                                  <Button Grid.Column="1" Content="Send" Style="{StaticResource ModernBtn}" Background="{DynamicResource GreenBrush}" Padding="14,7" Margin="8,0,0,0" Click="OnSendToManualIp"/>
+                                              </Grid>
+                                          </StackPanel>
+                                      </Border>
+                                  </Grid>
+                              </Border>
+                          </Grid>
+                      </Grid>
+
+                      <!-- SCREEN 3: RECEIVE -->
+                      <Grid x:Name="PanelReceive" Visibility="Collapsed">
+                          <Grid.RowDefinitions>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="*"/>
+                          </Grid.RowDefinitions>
+
+                          <DockPanel Grid.Row="0" Margin="0,0,0,14">
+                              <Button Content="← Back" Style="{StaticResource ModernBtn}" Background="{DynamicResource CardBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" DockPanel.Dock="Left" Click="OnLeaveSessionToHome"/>
+                              <TextBlock Text="Ready to Receive" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                              <Border DockPanel.Dock="Right" HorizontalAlignment="Right" Background="{DynamicResource GreenSoftBrush}" CornerRadius="12" Padding="12,5" VerticalAlignment="Center">
+                                  <TextBlock Text="● Visible on Network" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource GreenBrush}"/>
+                              </Border>
+                          </DockPanel>
+
+                          <Border Grid.Row="1" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="20" Padding="32" VerticalAlignment="Center" HorizontalAlignment="Center" Width="560">
+                              <StackPanel HorizontalAlignment="Center">
+                                  <Border Width="86" Height="86" CornerRadius="43" Background="{DynamicResource GreenSoftBrush}" Margin="0,0,0,18">
+                                      <TextBlock Text="↓" FontSize="38" FontWeight="Black" Foreground="{DynamicResource GreenBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                  </Border>
+                                  <TextBlock Text="Waiting for Sender..." FontSize="22" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center"/>
+                                  <TextBlock Text="Open Only Share → Send on your Android phone (connected to the same Wi-Fi or Hotspot). Tap this PC's name to send files directly." FontSize="13" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,20"/>
+
+                                  <Border Background="{DynamicResource WellBrush}" CornerRadius="14" Padding="16,12" Width="440">
+                                      <StackPanel>
+                                          <DockPanel Margin="0,0,0,6">
+                                              <TextBlock Text="PC Name" FontSize="12.5" Foreground="{DynamicResource MutedBrush}"/>
+                                              <TextBlock x:Name="TxtRecvDeviceName" Text="Windows PC" FontSize="13" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Right"/>
+                                          </DockPanel>
+                                          <DockPanel Margin="0,0,0,6">
+                                              <TextBlock Text="Local IP Address" FontSize="12.5" Foreground="{DynamicResource MutedBrush}"/>
+                                              <TextBlock x:Name="TxtRecvLocalIp" Text="--" FontSize="13" FontWeight="Bold" FontFamily="Consolas" Foreground="{DynamicResource AccentBrush}" HorizontalAlignment="Right"/>
+                                          </DockPanel>
+                                          <DockPanel>
+                                              <TextBlock Text="Save Folder" FontSize="12.5" Foreground="{DynamicResource MutedBrush}"/>
+                                              <TextBlock x:Name="TxtRecvSavePath" Text="Downloads\OnlyShare" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Right"/>
+                                          </DockPanel>
+                                      </StackPanel>
+                                  </Border>
+
+                                  <Button Content="Open Downloads\OnlyShare Folder" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentSoftBrush}" Foreground="{DynamicResource AccentBrush}" Margin="0,18,0,0" Width="260" Click="OnOpenSaveFolder"/>
+                              </StackPanel>
+                          </Border>
+                      </Grid>
+
+                      <!-- SCREEN 4: ACTIVE TRANSFER -->
+                      <Grid x:Name="PanelTransfer" Visibility="Collapsed">
+                          <Grid.RowDefinitions>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="*"/>
+                              <RowDefinition Height="Auto"/>
+                          </Grid.RowDefinitions>
+
+                          <DockPanel Grid.Row="0" Margin="0,0,0,14">
+                              <TextBlock x:Name="TxtTransferTitle" Text="Transferring..." FontSize="22" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                              <Border DockPanel.Dock="Right" HorizontalAlignment="Right" Background="{DynamicResource GreenSoftBrush}" CornerRadius="12" Padding="12,5" VerticalAlignment="Center">
+                                  <TextBlock x:Name="TxtTransferBadge" Text="Turbo Pipelined" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource GreenBrush}"/>
+                              </Border>
+                          </DockPanel>
+
+                          <Border Grid.Row="1" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="18" Padding="22" Margin="0,0,0,14">
+                              <StackPanel>
+                                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,10">
+                                      <TextBlock x:Name="TxtLiveSpeed" Text="0.0" FontSize="44" FontWeight="Black" Foreground="{DynamicResource AccentBrush}"/>
+                                      <TextBlock Text=" MB/s" FontSize="16" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Bottom" Margin="4,0,0,9"/>
+                                  </StackPanel>
+
+                                  <DockPanel Margin="0,0,0,6">
+                                      <TextBlock x:Name="TxtTransferBytes" Text="0 B / 0 B" FontSize="13" FontWeight="Bold" Foreground="{DynamicResource TextBrush}"/>
+                                      <TextBlock x:Name="TxtTransferPct" Text="0%" FontSize="13" FontWeight="Bold" Foreground="{DynamicResource AccentBrush}" HorizontalAlignment="Right"/>
+                                  </DockPanel>
+
+                                  <ProgressBar x:Name="ProgTransfer" Minimum="0" Maximum="100" Value="0" Height="12" Foreground="#0284C7" Background="{DynamicResource WellBrush}" BorderThickness="0"/>
+
+                                  <Grid Margin="0,14,0,0">
+                                      <Grid.ColumnDefinitions>
+                                          <ColumnDefinition Width="*"/>
+                                          <ColumnDefinition Width="12"/>
+                                          <ColumnDefinition Width="*"/>
+                                          <ColumnDefinition Width="12"/>
+                                          <ColumnDefinition Width="*"/>
+                                      </Grid.ColumnDefinitions>
+                                      <Border Grid.Column="0" Background="{DynamicResource WellBrush}" CornerRadius="12" Padding="10">
+                                          <StackPanel HorizontalAlignment="Center">
+                                              <TextBlock x:Name="TxtStatEta" Text="--" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center"/>
+                                              <TextBlock Text="Remaining" FontSize="11" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center"/>
+                                          </StackPanel>
+                                      </Border>
+                                      <Border Grid.Column="2" Background="{DynamicResource WellBrush}" CornerRadius="12" Padding="10">
+                                          <StackPanel HorizontalAlignment="Center">
+                                              <TextBlock x:Name="TxtStatDone" Text="0 B" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center"/>
+                                              <TextBlock Text="Transferred" FontSize="11" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center"/>
+                                          </StackPanel>
+                                      </Border>
+                                      <Border Grid.Column="4" Background="{DynamicResource WellBrush}" CornerRadius="12" Padding="10">
+                                          <StackPanel HorizontalAlignment="Center">
+                                              <TextBlock x:Name="TxtStatAvg" Text="0.0 MB/s" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" HorizontalAlignment="Center"/>
+                                              <TextBlock Text="Average Speed" FontSize="11" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center"/>
+                                          </StackPanel>
+                                      </Border>
+                                  </Grid>
+                              </StackPanel>
+                          </Border>
+
+                          <Border Grid.Row="2" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="14" Margin="0,0,0,14">
+                              <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                  <StackPanel x:Name="TransferFilesPanel"/>
+                              </ScrollViewer>
+                          </Border>
+
+                          <Grid Grid.Row="3">
+                              <Button x:Name="BtnCancelTransfer" Content="Stop / Cancel Transfer" Style="{StaticResource ModernBtn}" Background="#DC2626" Height="46" Click="OnCancelTransfer"/>
+                              <Grid x:Name="PanelDoneActions" Visibility="Collapsed">
+                                  <Grid.ColumnDefinitions>
+                                      <ColumnDefinition Width="*"/>
+                                      <ColumnDefinition Width="12"/>
+                                      <ColumnDefinition Width="*"/>
+                                  </Grid.ColumnDefinitions>
+                                  <Button Grid.Column="0" Content="Open Downloads Folder" Style="{StaticResource ModernBtn}" Background="{DynamicResource GreenBrush}" Height="46" Click="OnOpenSaveFolder"/>
+                                  <Button Grid.Column="2" Content="Done (Home)" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentBrush}" Height="46" Click="OnDoneToHome"/>
+                              </Grid>
+                          </Grid>
+                      </Grid>
+
+                      <!-- SCREEN 5: HISTORY -->
+                      <Grid x:Name="PanelHistory" Visibility="Collapsed">
+                          <Grid.RowDefinitions>
+                              <RowDefinition Height="Auto"/>
+                              <RowDefinition Height="*"/>
+                          </Grid.RowDefinitions>
+                          <DockPanel Grid.Row="0" Margin="0,0,0,14">
+                              <TextBlock Text="Transfer History" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                              <Button Content="Clear History" Style="{StaticResource ModernBtn}" Background="{DynamicResource CardBrush}" Foreground="#EF4444" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" DockPanel.Dock="Right" HorizontalAlignment="Right" Click="OnClearHistory"/>
+                          </DockPanel>
+                          <Border Grid.Row="1" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16">
+                              <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                  <StackPanel x:Name="HistoryListPanel"/>
+                              </ScrollViewer>
+                          </Border>
+                      </Grid>
+
+                      <!-- SCREEN 6: SETTINGS -->
+                      <ScrollViewer x:Name="PanelSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                          <StackPanel MaxWidth="620" HorizontalAlignment="Center" Width="620">
+                              <TextBlock Text="APPEARANCE" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" Margin="4,0,0,8"/>
+                              <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16" Margin="0,0,0,16">
+                                  <Grid>
+                                      <Grid.ColumnDefinitions>
+                                          <ColumnDefinition Width="*"/>
+                                          <ColumnDefinition Width="12"/>
+                                          <ColumnDefinition Width="*"/>
+                                      </Grid.ColumnDefinitions>
+                                      <Button x:Name="BtnThemeCeramic" Grid.Column="0" Content="Ceramic (Light)" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentSoftBrush}" Foreground="{DynamicResource AccentBrush}" Click="OnSelectCeramicTheme"/>
+                                      <Button x:Name="BtnThemeDark" Grid.Column="2" Content="Dark Mode" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" Click="OnSelectDarkTheme"/>
+                                  </Grid>
+                              </Border>
+
+                              <TextBlock Text="DEVICE NAME" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" Margin="4,0,0,8"/>
+                              <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16" Margin="0,0,0,16">
+                                  <Grid>
+                                      <Grid.ColumnDefinitions>
+                                          <ColumnDefinition Width="*"/>
+                                          <ColumnDefinition Width="Auto"/>
+                                      </Grid.ColumnDefinitions>
+                                      <TextBox x:Name="TxtDeviceNameInput" Height="40" VerticalContentAlignment="Center" Padding="12,0" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" FontSize="14" FontWeight="SemiBold"/>
+                                      <Button Grid.Column="1" Content="Save" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentBrush}" Margin="10,0,0,0" Click="OnSaveDeviceName"/>
+                                  </Grid>
+                              </Border>
+
+                              <TextBlock Text="PREFERENCES" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" Margin="4,0,0,8"/>
+                              <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16" Margin="0,0,0,16">
+                                  <CheckBox x:Name="ChkSoundEnabled" Content="Enable Transfer &amp; Request Sound Alerts" IsChecked="True" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"/>
+                              </Border>
+
+                              <TextBlock Text="SUPPORT &amp; LEGAL" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource MutedBrush}" Margin="4,0,0,8"/>
+                              <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="16" Padding="16" Margin="0,0,0,16">
+                                  <StackPanel>
+                                      <Button Content="Privacy Policy" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8" Click="OnShowPrivacy"/>
+                                      <Button Content="Terms of Service" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8" Click="OnShowTerms"/>
+                                      <Button Content="Contact Us (nbprojects98@gmail.com)" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8" Click="OnCopyEmail"/>
+                                      <TextBlock Text="Only Share for Windows • Version 1.0.0 • NB PROJECT" FontSize="12" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                                  </StackPanel>
+                              </Border>
+                          </StackPanel>
+                      </ScrollViewer>
+                  </Grid>
+
+                  <!-- MODAL OVERLAY: INCOMING OFFER -->
+                  <Grid x:Name="OverlayOffer" Grid.RowSpan="2" Background="#99050A14" Visibility="Collapsed">
+                      <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="20" Padding="24" Width="430" VerticalAlignment="Center" HorizontalAlignment="Center">
+                          <StackPanel>
+                              <TextBlock x:Name="TxtOfferType" Text="INCOMING TRANSFER REQUEST" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource GreenBrush}"/>
+                              <TextBlock x:Name="TxtOfferSender" Text="Android Device" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" Margin="0,4,0,12"/>
+                              <Border Background="{DynamicResource WellBrush}" CornerRadius="12" Padding="12" Margin="0,0,0,14">
+                                  <StackPanel>
+                                      <TextBlock x:Name="TxtOfferSummary" Text="1 file • 100 MB" FontSize="13.5" FontWeight="Bold" Foreground="{DynamicResource TextBrush}"/>
+                                      <TextBlock x:Name="TxtOfferPreview" Text="" FontSize="12.5" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                                  </StackPanel>
+                              </Border>
+                              <Grid>
+                                  <Grid.ColumnDefinitions>
+                                      <ColumnDefinition Width="*"/>
+                                      <ColumnDefinition Width="12"/>
+                                      <ColumnDefinition Width="*"/>
+                                  </Grid.ColumnDefinitions>
+                                  <Button Grid.Column="0" Content="Decline" Style="{StaticResource ModernBtn}" Background="#DC2626" Click="OnDeclineOffer"/>
+                                  <Button Grid.Column="2" Content="Accept" Style="{StaticResource ModernBtn}" Background="{DynamicResource GreenBrush}" Click="OnAcceptOffer"/>
+                              </Grid>
+                          </StackPanel>
+                      </Border>
+                  </Grid>
+
+                  <!-- MODAL OVERLAY: BEAM TEXT SEND -->
+                  <Grid x:Name="OverlayTextSend" Grid.RowSpan="2" Background="#99050A14" Visibility="Collapsed">
+                      <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="20" Padding="24" Width="440" VerticalAlignment="Center" HorizontalAlignment="Center">
+                          <StackPanel>
+                              <TextBlock Text="Beam Text or Link" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10"/>
+                              <TextBox x:Name="TxtBeamInput" Height="110" AcceptsReturn="True" TextWrapping="Wrap" Padding="10" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" FontSize="13.5" Margin="0,0,0,14"/>
+                              <Grid>
+                                  <Grid.ColumnDefinitions>
+                                      <ColumnDefinition Width="*"/>
+                                      <ColumnDefinition Width="12"/>
+                                      <ColumnDefinition Width="*"/>
+                                  </Grid.ColumnDefinitions>
+                                  <Button Grid.Column="0" Content="Cancel" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" Click="OnCloseTextSend"/>
+                                  <Button Grid.Column="2" Content="Find Device &amp; Send" Style="{StaticResource ModernBtn}" Background="{DynamicResource GreenBrush}" Click="OnProceedBeamText"/>
+                              </Grid>
+                          </StackPanel>
+                      </Border>
+                  </Grid>
+
+                  <!-- MODAL OVERLAY: RECEIVED TEXT -->
+                  <Grid x:Name="OverlayTextRecv" Grid.RowSpan="2" Background="#99050A14" Visibility="Collapsed">
+                      <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="20" Padding="24" Width="450" VerticalAlignment="Center" HorizontalAlignment="Center">
+                          <StackPanel>
+                              <TextBlock Text="TEXT RECEIVED" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource GreenBrush}"/>
+                              <TextBlock x:Name="TxtRecvFrom" Text="From Device" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" Margin="0,4,0,12"/>
+                              <TextBox x:Name="TxtRecvContent" IsReadOnly="True" Height="120" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="10" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" BorderThickness="0" FontSize="13.5" Margin="0,0,0,14"/>
+                              <Grid>
+                                  <Grid.ColumnDefinitions>
+                                      <ColumnDefinition Width="*"/>
+                                      <ColumnDefinition Width="12"/>
+                                      <ColumnDefinition Width="*"/>
+                                  </Grid.ColumnDefinitions>
+                                  <Button Grid.Column="0" Content="Close" Style="{StaticResource ModernBtn}" Background="{DynamicResource WellBrush}" Foreground="{DynamicResource TextBrush}" Click="OnCloseTextRecv"/>
+                                  <Button Grid.Column="2" Content="Copy Text" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentBrush}" Click="OnCopyRecvText"/>
+                              </Grid>
+                          </StackPanel>
+                      </Border>
+                  </Grid>
+
+                  <!-- MODAL OVERLAY: PRIVACY / TERMS -->
+                  <Grid x:Name="OverlayLegal" Grid.RowSpan="2" Background="#99050A14" Visibility="Collapsed">
+                      <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource BorderBrushTheme}" BorderThickness="1" CornerRadius="20" Padding="24" Width="540" MaxHeight="520" VerticalAlignment="Center" HorizontalAlignment="Center">
+                          <Grid>
+                              <Grid.RowDefinitions>
+                                  <RowDefinition Height="Auto"/>
+                                  <RowDefinition Height="*"/>
+                                  <RowDefinition Height="Auto"/>
+                              </Grid.RowDefinitions>
+                              <TextBlock x:Name="TxtLegalTitle" Text="Legal" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,12"/>
+                              <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,0,0,14">
+                                  <TextBlock x:Name="TxtLegalBody" TextWrapping="Wrap" FontSize="13" LineHeight="21" Foreground="{DynamicResource MutedBrush}"/>
+                              </ScrollViewer>
+                              <Button Grid.Row="2" Content="Close" Style="{StaticResource ModernBtn}" Background="{DynamicResource AccentBrush}" Click="OnCloseLegal"/>
+                          </Grid>
+                      </Border>
+                  </Grid>
+
+                  <!-- TOAST BANNER -->
+                  <Border x:Name="ToastBanner" Grid.Row="1" Background="#0F172A" CornerRadius="20" Padding="18,9" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,12" Visibility="Collapsed">
+                      <TextBlock x:Name="TxtToast" Text="" Foreground="White" FontSize="12.5" FontWeight="SemiBold"/>
+                  </Border>
+              </Grid>
+          </Window>
+          WIN_EOF
+
+          cat << 'WIN_EOF' > winapp/MainWindow.xaml.cs
+          using System;
+          using System.Collections.Generic;
+          using System.Diagnostics;
+          using System.IO;
+          using System.Linq;
+          using System.Media;
+          using System.Windows;
+          using System.Windows.Controls;
+          using System.Windows.Media;
+          using System.Windows.Threading;
+          using Microsoft.Win32;
+
+          namespace OnlyShareWin
+          {
+              public class HistoryEntry
+              {
+                  public string Direction { get; set; }
+                  public string FileName { get; set; }
+                  public long Size { get; set; }
+                  public double AvgSpeed { get; set; }
+                  public string SavedPath { get; set; }
+                  public string TimeText { get; set; }
+              }
+
+              public partial class MainWindow : Window
+              {
+                  private readonly TransferEngine _engine = new TransferEngine();
+                  private readonly List<FileItemInfo> _sendQueue = new List<FileItemInfo>();
+                  private readonly List<HistoryEntry> _history = new List<HistoryEntry>();
+                  private readonly DispatcherTimer _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.6) };
+
+                  private string _pendingBeamText = "";
+                  private string _transferDirection = "send";
+                  private List<FileItemInfo> _activeBatch = new List<FileItemInfo>();
+                  private readonly Dictionary<string, long> _donePerFile = new Dictionary<string, long>();
+                  private long _batchTotalBytes = 0;
+                  private DateTime _batchStartTime = DateTime.UtcNow;
+
+                  public MainWindow()
+                  {
+                      InitializeComponent();
+
+                      _toastTimer.Tick += (s, e) => { _toastTimer.Stop(); ToastBanner.Visibility = Visibility.Collapsed; };
+
+                      TxtHeaderDevice.Text = _engine.DeviceName;
+                      TxtDeviceNameInput.Text = _engine.DeviceName;
+                      RefreshHeaderIp();
+
+                      WireEngineEvents();
+                      RenderQueueList();
+                      RenderHistoryLists();
+                  }
+
+                  private void WireEngineEvents()
+                  {
+                      _engine.PeersUpdated += peers => Dispatcher.Invoke(() => RenderPeersList(peers));
+
+                      _engine.StatusChanged += (msg, isErr) => Dispatcher.Invoke(() =>
+                      {
+                          TxtSendStatus.Text = msg;
+                          TxtSendStatus.Foreground = isErr ? new SolidColorBrush(Color.FromRgb(239, 68, 68)) : (Brush)FindResource("AccentBrush");
+                          if (isErr) ShowToast(msg);
+                      });
+
+                      _engine.IncomingOffer += offer => Dispatcher.Invoke(() =>
+                      {
+                          TxtOfferType.Text = offer.IsText ? "INCOMING TEXT / LINK" : "INCOMING TRANSFER REQUEST";
+                          TxtOfferSender.Text = string.IsNullOrEmpty(offer.SenderName) ? "Nearby Device" : offer.SenderName;
+                          if (offer.IsText)
+                          {
+                              TxtOfferSummary.Text = "1 Text Message (" + TransferEngine.FormatBytes(offer.TotalBytes) + ")";
+                              TxtOfferPreview.Text = offer.TextPreview;
+                          }
+                          else
+                          {
+                              TxtOfferSummary.Text = $"{offer.Files.Count} file(s) • {TransferEngine.FormatBytes(offer.TotalBytes)}";
+                              TxtOfferPreview.Text = string.Join("\n", offer.Files.Take(5).Select(f => "• " + f.Name + " (" + TransferEngine.FormatBytes(f.Size) + ")"))
+                                  + (offer.Files.Count > 5 ? $"\n+ {offer.Files.Count - 5} more files" : "");
+                          }
+                          OverlayOffer.Visibility = Visibility.Visible;
+                          PlayAlertSound();
+                      });
+
+                      _engine.IncomingTextReceived += (sender, content) => Dispatcher.Invoke(() =>
+                      {
+                          OverlayOffer.Visibility = Visibility.Collapsed;
+                          TxtRecvFrom.Text = "From " + (string.IsNullOrEmpty(sender) ? "Nearby Device" : sender);
+                          TxtRecvContent.Text = content ?? "";
+                          OverlayTextRecv.Visibility = Visibility.Visible;
+                          PlayAlertSound();
+                      });
+
+                      _engine.BatchStarted += (dir, files) => Dispatcher.Invoke(() =>
+                      {
+                          OverlayOffer.Visibility = Visibility.Collapsed;
+                          _transferDirection = dir;
+                          _activeBatch = files ?? new List<FileItemInfo>();
+                          _donePerFile.Clear();
+                          _batchTotalBytes = _activeBatch.Sum(f => f.Size);
+                          _batchStartTime = DateTime.UtcNow;
+
+                          TxtTransferTitle.Text = dir == "send" ? "Sending Files..." : "Receiving Files...";
+                          TxtTransferBadge.Text = "Turbo Pipelined";
+                          BtnCancelTransfer.Visibility = Visibility.Visible;
+                          PanelDoneActions.Visibility = Visibility.Collapsed;
+
+                          ShowScreen(PanelTransfer);
+                          UpdateTransferVisuals(0, 0);
+                      });
+
+                      _engine.ProgressChanged += (dir, fileName, done, total, speed) => Dispatcher.Invoke(() =>
+                      {
+                          _donePerFile[fileName] = done;
+                          double elapsed = Math.Max(0.2, (DateTime.UtcNow - _batchStartTime).TotalSeconds);
+                          long sumDone = _donePerFile.Values.Sum();
+                          double trueAvg = (sumDone / (1024.0 * 1024.0)) / elapsed;
+                          UpdateTransferVisuals(speed, trueAvg);
+                      });
+
+                      _engine.FileCompleted += (dir, fileName, total, avg, savedPath) => Dispatcher.Invoke(() =>
+                      {
+                          if (fileName == "__TEXT_SENT__")
+                          {
+                              _pendingBeamText = "";
+                              PlayAlertSound();
+                              ShowToast("Text sent successfully!");
+                              OnLeaveSessionToHome(null, null);
+                              return;
+                          }
+
+                          _donePerFile[fileName] = total;
+                          double elapsed = Math.Max(0.2, (DateTime.UtcNow - _batchStartTime).TotalSeconds);
+                          long sumDone = _donePerFile.Values.Sum();
+                          double trueAvg = (sumDone / (1024.0 * 1024.0)) / elapsed;
+                          UpdateTransferVisuals(trueAvg, trueAvg);
+
+                          _history.Insert(0, new HistoryEntry
+                          {
+                              Direction = dir,
+                              FileName = fileName,
+                              Size = total,
+                              AvgSpeed = trueAvg,
+                              SavedPath = savedPath,
+                              TimeText = DateTime.Now.ToString("HH:mm")
+                          });
+                          if (_history.Count > 50) _history.RemoveAt(_history.Count - 1);
+                          RenderHistoryLists();
+
+                          bool allDone = _activeBatch.All(f => _donePerFile.TryGetValue(f.Name, out long d) && d >= f.Size);
+                          if (allDone)
+                          {
+                              TxtTransferTitle.Text = dir == "send" ? "Sent Successfully" : "Received Successfully";
+                              TxtTransferBadge.Text = "Done";
+                              BtnCancelTransfer.Visibility = Visibility.Collapsed;
+                              PanelDoneActions.Visibility = Visibility.Visible;
+                              PlayAlertSound();
+                              ShowToast("Transfer complete!");
+                          }
+                      });
+
+                      _engine.TransferCancelled += reason => Dispatcher.Invoke(() =>
+                      {
+                          OverlayOffer.Visibility = Visibility.Collapsed;
+                          ShowToast(string.IsNullOrEmpty(reason) ? "Transfer cancelled" : reason);
+                          if (PanelTransfer.Visibility == Visibility.Visible)
+                          {
+                              TxtTransferTitle.Text = "Transfer Stopped";
+                              TxtTransferBadge.Text = "Stopped";
+                              TxtLiveSpeed.Text = "0.0";
+                              TxtStatEta.Text = "--";
+                              BtnCancelTransfer.Visibility = Visibility.Collapsed;
+                              PanelDoneActions.Visibility = Visibility.Visible;
+                          }
+                          else
+                          {
+                              TxtSendStatus.Text = reason ?? "Transfer cancelled";
+                          }
+                      });
+                  }
+
+                  private void RefreshHeaderIp()
+                  {
+                      string ip = TransferEngine.GetPrimaryLocalIp();
+                      TxtHeaderIp.Text = string.IsNullOrEmpty(ip) ? "No Wi-Fi / LAN" : ip;
+                      TxtRecvLocalIp.Text = string.IsNullOrEmpty(ip) ? "Not connected" : ip;
+                      TxtRecvDeviceName.Text = _engine.DeviceName;
+                      TxtRecvSavePath.Text = _engine.SaveFolder;
+                  }
+
+                  private void ShowScreen(UIElement target)
+                  {
+                      PanelHome.Visibility = Visibility.Collapsed;
+                      PanelSend.Visibility = Visibility.Collapsed;
+                      PanelReceive.Visibility = Visibility.Collapsed;
+                      PanelTransfer.Visibility = Visibility.Collapsed;
+                      PanelHistory.Visibility = Visibility.Collapsed;
+                      PanelSettings.Visibility = Visibility.Collapsed;
+                      target.Visibility = Visibility.Visible;
+
+                      SetNavHighlight(target == PanelHome ? BtnNavHome : (target == PanelHistory ? BtnNavHistory : (target == PanelSettings ? BtnNavSettings : null)));
+                      RefreshHeaderIp();
+                  }
+
+                  private void SetNavHighlight(Button active)
+                  {
+                      foreach (var btn in new[] { BtnNavHome, BtnNavHistory, BtnNavSettings })
+                      {
+                          bool isAct = btn == active;
+                          btn.Background = isAct ? (Brush)FindResource("AccentSoftBrush") : Brushes.Transparent;
+                          btn.Foreground = isAct ? (Brush)FindResource("AccentBrush") : (Brush)FindResource("MutedBrush");
+                      }
+                  }
+
+                  private void PlayAlertSound()
+                  {
+                      if (ChkSoundEnabled.IsChecked != true) return;
+                      try { SystemSounds.Asterisk.Play(); } catch { }
+                  }
+
+                  private void ShowToast(string msg)
+                  {
+                      TxtToast.Text = msg;
+                      ToastBanner.Visibility = Visibility.Visible;
+                      _toastTimer.Stop();
+                      _toastTimer.Start();
+                  }
+
+                  // NAVIGATION & SESSIONS
+                  private void OnNavHome(object sender, RoutedEventArgs e)
+                  {
+                      _engine.StopSessionKeepCancel();
+                      ShowScreen(PanelHome);
+                  }
+
+                  private void OnNavHistory(object sender, RoutedEventArgs e)
+                  {
+                      _engine.StopSessionKeepCancel();
+                      RenderHistoryLists();
+                      ShowScreen(PanelHistory);
+                  }
+
+                  private void OnNavSettings(object sender, RoutedEventArgs e)
+                  {
+                      _engine.StopSessionKeepCancel();
+                      TxtDeviceNameInput.Text = _engine.DeviceName;
+                      ShowScreen(PanelSettings);
+                  }
+
+                  private void OnOpenSend(object sender, RoutedEventArgs e)
+                  {
+                      _pendingBeamText = "";
+                      TxtSendHeader.Text = "Send Files";
+                      OpenSendView();
+                  }
+
+                  private void OpenSendView()
+                  {
+                      PeersListPanel.Children.Clear();
+                      PeersListPanel.Children.Add(MakeMutedText("Scanning local network...\nEnsure Only Share → Receive is open on your phone."));
+                      TxtPeerCount.Text = "Scanning...";
+                      ShowScreen(PanelSend);
+                      _engine.StartSendScanner();
+                  }
+
+                  private void OnOpenReceive(object sender, RoutedEventArgs e)
+                  {
+                      ShowScreen(PanelReceive);
+                      _engine.StartReceiveMode();
+                  }
+
+                  private void OnLeaveSessionToHome(object sender, RoutedEventArgs e)
+                  {
+                      _pendingBeamText = "";
+                      _engine.StopSessionKeepCancel();
+                      ShowScreen(PanelHome);
+                  }
+
+                  private void OnRescanPeers(object sender, RoutedEventArgs e)
+                  {
+                      RefreshHeaderIp();
+                      _engine.StartSendScanner();
+                      ShowToast("Rescanning network...");
+                  }
+
+                  // FILE PICKING & DRAG-DROP
+                  private void OnPickFiles(object sender, RoutedEventArgs e)
+                  {
+                      var dlg = new OpenFileDialog { Multiselect = true, Title = "Select Files to Send" };
+                      if (dlg.ShowDialog() == true)
+                      {
+                          AddFilePaths(dlg.FileNames);
+                      }
+                  }
+
+                  private void OnWindowDragOver(object sender, DragEventArgs e)
+                  {
+                      e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+                      e.Handled = true;
+                  }
+
+                  private void OnWindowDrop(object sender, DragEventArgs e)
+                  {
+                      if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                      if (e.Data.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
+                      {
+                          _pendingBeamText = "";
+                          AddFilePaths(paths);
+                          if (PanelSend.Visibility != Visibility.Visible && PanelTransfer.Visibility != Visibility.Visible)
+                          {
+                              TxtSendHeader.Text = "Send Files";
+                              OpenSendView();
+                          }
+                      }
+                  }
+
+                  private void AddFilePaths(IEnumerable<string> paths)
+                  {
+                      int added = 0;
+                      foreach (string p in paths)
+                      {
+                          if (File.Exists(p))
+                          {
+                              if (AddSingleFile(p)) added++;
+                          }
+                          else if (Directory.Exists(p))
+                          {
+                              try
+                              {
+                                  foreach (string f in Directory.GetFiles(p))
+                                  {
+                                      if (AddSingleFile(f)) added++;
+                                  }
+                              }
+                              catch { }
+                          }
+                      }
+                      RenderQueueList();
+                      if (added > 0) ShowToast($"Added {added} file(s)");
+                  }
+
+                  private bool AddSingleFile(string path)
+                  {
+                      if (_sendQueue.Any(x => string.Equals(x.FullPath, path, StringComparison.OrdinalIgnoreCase))) return false;
+                      var fi = new FileInfo(path);
+                      _sendQueue.Add(new FileItemInfo
+                      {
+                          FullPath = fi.FullName,
+                          Name = fi.Name,
+                          Size = fi.Length,
+                          Mime = GuessMime(fi.Extension)
+                      });
+                      return true;
+                  }
+
+                  private void OnClearQueue(object sender, RoutedEventArgs e)
+                  {
+                      _sendQueue.Clear();
+                      RenderQueueList();
+                  }
+
+                  private void RenderQueueList()
+                  {
+                      SendQueueList.Children.Clear();
+                      long total = _sendQueue.Sum(f => f.Size);
+                      TxtQueueSummary.Text = !string.IsNullOrEmpty(_pendingBeamText)
+                          ? "TEXT BEAM READY"
+                          : $"SELECTED FILES ({_sendQueue.Count}) • {TransferEngine.FormatBytes(total)}";
+
+                      if (!string.IsNullOrEmpty(_pendingBeamText))
+                      {
+                          SendQueueList.Children.Add(MakeMutedText("Text message ready to send:\n\n" + _pendingBeamText));
+                          return;
+                      }
+
+                      if (_sendQueue.Count == 0)
+                      {
+                          SendQueueList.Children.Add(MakeMutedText("No files selected yet.\nClick '+ Add Files' or drag & drop files here."));
+                          return;
+                      }
+
+                      for (int i = 0; i < _sendQueue.Count; i++)
+                      {
+                          var item = _sendQueue[i];
+                          int idx = i;
+                          var row = new Border
+                          {
+                              Background = (Brush)FindResource("WellBrush"),
+                              CornerRadius = new CornerRadius(10),
+                              Padding = new Thickness(10, 8, 10, 8),
+                              Margin = new Thickness(0, 0, 0, 7)
+                          };
+                          var grid = new Grid();
+                          grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                          grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                          var meta = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                          meta.Children.Add(new TextBlock { Text = item.Name, FontWeight = FontWeights.SemiBold, FontSize = 13, Foreground = (Brush)FindResource("TextBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
+                          meta.Children.Add(new TextBlock { Text = TransferEngine.FormatBytes(item.Size), FontSize = 11.5, Foreground = (Brush)FindResource("MutedBrush") });
+                          grid.Children.Add(meta);
+
+                          var rmBtn = new Button
+                          {
+                              Content = "✕",
+                              Width = 28,
+                              Height = 28,
+                              Padding = new Thickness(0),
+                              Background = Brushes.Transparent,
+                              Foreground = new SolidColorBrush(Color.FromRgb(239, 68, 68)),
+                              Style = (Style)FindResource("ModernBtn")
+                          };
+                          rmBtn.Click += (s, ev) => { _sendQueue.RemoveAt(idx); RenderQueueList(); };
+                          Grid.SetColumn(rmBtn, 1);
+                          grid.Children.Add(rmBtn);
+
+                          row.Child = grid;
+                          SendQueueList.Children.Add(row);
+                      }
+                  }
+
+                  private void RenderPeersList(List<PeerDevice> peers)
+                  {
+                      PeersListPanel.Children.Clear();
+                      TxtPeerCount.Text = $"{peers.Count} Found";
+                      if (peers.Count == 0)
+                      {
+                          PeersListPanel.Children.Add(MakeMutedText("Scanning local network...\nEnsure Only Share → Receive is open on your phone."));
+                          return;
+                      }
+
+                      foreach (var p in peers)
+                      {
+                          var card = new Border
+                          {
+                              Background = (Brush)FindResource("WellBrush"),
+                              CornerRadius = new CornerRadius(12),
+                              Padding = new Thickness(12, 10, 12, 10),
+                              Margin = new Thickness(0, 0, 0, 8)
+                          };
+                          var g = new Grid();
+                          g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                          g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                          var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                          info.Children.Add(new TextBlock { Text = p.Name, FontSize = 14, FontWeight = FontWeights.Bold, Foreground = (Brush)FindResource("TextBrush") });
+                          info.Children.Add(new TextBlock { Text = "Direct Wi-Fi • " + p.Ip, FontSize = 11.5, Foreground = (Brush)FindResource("MutedBrush") });
+                          g.Children.Add(info);
+
+                          var sendBtn = new Button
+                          {
+                              Content = "Send ›",
+                              Background = (Brush)FindResource("GreenBrush"),
+                              Padding = new Thickness(14, 7, 14, 7),
+                              FontSize = 12.5,
+                              Style = (Style)FindResource("ModernBtn")
+                          };
+                          string targetIp = p.Ip;
+                          string targetName = p.Name;
+                          sendBtn.Click += (s, ev) => TriggerSendToIp(targetIp, targetName);
+                          Grid.SetColumn(sendBtn, 1);
+                          g.Children.Add(sendBtn);
+
+                          card.Child = g;
+                          PeersListPanel.Children.Add(card);
+                      }
+                  }
+
+                  private void OnSendToManualIp(object sender, RoutedEventArgs e)
+                  {
+                      string ip = (TxtManualIp.Text ?? "").Trim();
+                      if (string.IsNullOrEmpty(ip)) { ShowToast("Enter receiver's local IP address"); return; }
+                      TriggerSendToIp(ip, ip);
+                  }
+
+                  private void TriggerSendToIp(string ip, string name)
+                  {
+                      if (!string.IsNullOrEmpty(_pendingBeamText))
+                      {
+                          TxtSendStatus.Text = $"Sending text to {name}...";
+                          _engine.SendTextToIp(ip, _pendingBeamText);
+                          return;
+                      }
+                      if (_sendQueue.Count == 0)
+                      {
+                          ShowToast("Please add at least one file first");
+                          return;
+                      }
+                      TxtSendStatus.Text = $"Connecting to {name} ({ip})... Waiting for approval.";
+                      _engine.SendFilesToIp(ip, new List<FileItemInfo>(_sendQueue));
+                  }
+
+                  // TRANSFER UI
+                  private void UpdateTransferVisuals(double speed, double avg)
+                  {
+                      long done = _donePerFile.Values.Sum();
+                      long total = Math.Max(done, _batchTotalBytes);
+                      double pct = total > 0 ? Math.Min(100.0, (done * 100.0) / total) : 0;
+                      double etaSec = speed > 0.1 ? Math.Max(0, total - done) / (speed * 1024.0 * 1024.0) : 0;
+
+                      TxtLiveSpeed.Text = speed.ToString("0.0");
+                      TxtTransferBytes.Text = $"{TransferEngine.FormatBytes(done)} / {TransferEngine.FormatBytes(total)}";
+                      TxtTransferPct.Text = pct.ToString("0.0") + "%";
+                      ProgTransfer.Value = pct;
+                      TxtStatDone.Text = TransferEngine.FormatBytes(done);
+                      TxtStatAvg.Text = avg.ToString("0.0") + " MB/s";
+                      TxtStatEta.Text = pct >= 100 ? "Done" : FormatEta(etaSec);
+
+                      TransferFilesPanel.Children.Clear();
+                      foreach (var f in _activeBatch)
+                      {
+                          long fDone = _donePerFile.TryGetValue(f.Name, out long v) ? v : 0;
+                          double fp = f.Size > 0 ? Math.Min(100.0, (fDone * 100.0) / f.Size) : 0;
+
+                          var row = new Border
+                          {
+                              Background = (Brush)FindResource("WellBrush"),
+                              CornerRadius = new CornerRadius(10),
+                              Padding = new Thickness(10, 8, 10, 8),
+                              Margin = new Thickness(0, 0, 0, 7)
+                          };
+                          var sp = new StackPanel();
+                          var top = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+                          top.Children.Add(new TextBlock { Text = f.Name, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = (Brush)FindResource("TextBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
+                          var statusTxt = new TextBlock
+                          {
+                              Text = fp >= 100 ? "✓ Done" : fp.ToString("0") + "%",
+                              FontSize = 12,
+                              FontWeight = FontWeights.Bold,
+                              Foreground = fp >= 100 ? (Brush)FindResource("GreenBrush") : (Brush)FindResource("AccentBrush"),
+                              HorizontalAlignment = HorizontalAlignment.Right
+                          };
+                          DockPanel.SetDock(statusTxt, Dock.Right);
+                          top.Children.Add(statusTxt);
+                          sp.Children.Add(top);
+                          sp.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = fp, Height = 6, BorderThickness = new Thickness(0), Foreground = new SolidColorBrush(Color.FromRgb(2, 132, 199)) });
+                          row.Child = sp;
+                          TransferFilesPanel.Children.Add(row);
+                      }
+                  }
+
+                  private void OnCancelTransfer(object sender, RoutedEventArgs e)
+                  {
+                      _engine.CancelActiveTransfer();
+                      ShowToast("Transfer cancelled on both devices");
+                      ShowScreen(PanelHome);
+                  }
+
+                  private void OnDoneToHome(object sender, RoutedEventArgs e)
+                  {
+                      if (_transferDirection == "send") _sendQueue.Clear();
+                      _engine.StopSessionKeepCancel();
+                      ShowScreen(PanelHome);
+                  }
+
+                  // OFFERS & TEXT MODALS
+                  private void OnAcceptOffer(object sender, RoutedEventArgs e)
+                  {
+                      OverlayOffer.Visibility = Visibility.Collapsed;
+                      _engine.RespondToOffer(true);
+                  }
+
+                  private void OnDeclineOffer(object sender, RoutedEventArgs e)
+                  {
+                      OverlayOffer.Visibility = Visibility.Collapsed;
+                      _engine.RespondToOffer(false);
+                      ShowToast("Transfer declined");
+                  }
+
+                  private void OnOpenTextBeam(object sender, RoutedEventArgs e)
+                  {
+                      TxtBeamInput.Text = "";
+                      OverlayTextSend.Visibility = Visibility.Visible;
+                      TxtBeamInput.Focus();
+                  }
+
+                  private void OnCloseTextSend(object sender, RoutedEventArgs e) => OverlayTextSend.Visibility = Visibility.Collapsed;
+
+                  private void OnProceedBeamText(object sender, RoutedEventArgs e)
+                  {
+                      string txt = (TxtBeamInput.Text ?? "").Trim();
+                      if (string.IsNullOrEmpty(txt)) { ShowToast("Enter text or link first"); return; }
+                      _pendingBeamText = txt;
+                      OverlayTextSend.Visibility = Visibility.Collapsed;
+                      TxtSendHeader.Text = "Beam Text / Link";
+                      RenderQueueList();
+                      OpenSendView();
+                  }
+
+                  private void OnCloseTextRecv(object sender, RoutedEventArgs e) => OverlayTextRecv.Visibility = Visibility.Collapsed;
+
+                  private void OnCopyRecvText(object sender, RoutedEventArgs e)
+                  {
+                      try { Clipboard.SetText(TxtRecvContent.Text ?? ""); ShowToast("Text copied to clipboard"); } catch { }
+                  }
+
+                  // HISTORY
+                  private void OnClearHistory(object sender, RoutedEventArgs e)
+                  {
+                      _history.Clear();
+                      RenderHistoryLists();
+                      ShowToast("History cleared");
+                  }
+
+                  private void RenderHistoryLists()
+                  {
+                      FillHistoryPanel(HomeRecentList, _history.Take(4).ToList());
+                      FillHistoryPanel(HistoryListPanel, _history);
+                  }
+
+                  private void FillHistoryPanel(StackPanel target, List<HistoryEntry> items)
+                  {
+                      target.Children.Clear();
+                      if (items.Count == 0)
+                      {
+                          target.Children.Add(MakeMutedText("No transfers yet."));
+                          return;
+                      }
+                      foreach (var h in items)
+                      {
+                          var row = new Border
+                          {
+                              Background = (Brush)FindResource("WellBrush"),
+                              CornerRadius = new CornerRadius(10),
+                              Padding = new Thickness(12, 9, 12, 9),
+                              Margin = new Thickness(0, 0, 0, 7)
+                          };
+                          var g = new Grid();
+                          g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                          g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                          var sp = new StackPanel();
+                          sp.Children.Add(new TextBlock { Text = h.FileName, FontWeight = FontWeights.SemiBold, FontSize = 13, Foreground = (Brush)FindResource("TextBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
+                          sp.Children.Add(new TextBlock { Text = $"{(h.Direction == "send" ? "Sent" : "Received")} • {TransferEngine.FormatBytes(h.Size)} • {h.AvgSpeed:0.0} MB/s • {h.TimeText}", FontSize = 11.5, Foreground = (Brush)FindResource("MutedBrush") });
+                          g.Children.Add(sp);
+
+                          if (h.Direction == "receive" && !string.IsNullOrEmpty(h.SavedPath) && File.Exists(h.SavedPath))
+                          {
+                              var openBtn = new Button
+                              {
+                                  Content = "Open",
+                                  Background = (Brush)FindResource("AccentBrush"),
+                                  Padding = new Thickness(12, 6, 12, 6),
+                                  FontSize = 12,
+                                  Style = (Style)FindResource("ModernBtn")
+                              };
+                              string pathToOpen = h.SavedPath;
+                              openBtn.Click += (s, ev) => { try { Process.Start(new ProcessStartInfo { FileName = pathToOpen, UseShellExecute = true }); } catch { } };
+                              Grid.SetColumn(openBtn, 1);
+                              g.Children.Add(openBtn);
+                          }
+
+                          row.Child = g;
+                          target.Children.Add(row);
+                      }
+                  }
+
+                  // SETTINGS, THEME & LEGAL
+                  private void OnSelectCeramicTheme(object sender, RoutedEventArgs e) => ApplyTheme(false);
+                  private void OnSelectDarkTheme(object sender, RoutedEventArgs e) => ApplyTheme(true);
+
+                  private void ApplyTheme(bool dark)
+                  {
+                      Resources["BgBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)11 : (byte)242, dark ? (byte)17 : (byte)246, dark ? (byte)28 : (byte)251));
+                      Resources["BarBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)16 : (byte)255, dark ? (byte)24 : (byte)255, dark ? (byte)39 : (byte)255));
+                      Resources["CardBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)20 : (byte)255, dark ? (byte)30 : (byte)255, dark ? (byte)48 : (byte)255));
+                      Resources["WellBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)12 : (byte)238, dark ? (byte)19 : (byte)243, dark ? (byte)32 : (byte)250));
+                      Resources["BorderBrushTheme"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)35 : (byte)220, dark ? (byte)49 : (byte)229, dark ? (byte)71 : (byte)240));
+                      Resources["TextBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)248 : (byte)15, dark ? (byte)250 : (byte)23, dark ? (byte)252 : (byte)42));
+                      Resources["MutedBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)142 : (byte)100, dark ? (byte)163 : (byte)116, dark ? (byte)190 : (byte)139));
+                      Resources["AccentSoftBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)16 : (byte)224, dark ? (byte)46 : (byte)242, dark ? (byte)74 : (byte)254));
+                      Resources["GreenSoftBrush"] = new SolidColorBrush(Color.FromRgb(dark ? (byte)12 : (byte)220, dark ? (byte)51 : (byte)252, dark ? (byte)42 : (byte)231));
+
+                      BtnThemeCeramic.Background = !dark ? (Brush)FindResource("AccentSoftBrush") : (Brush)FindResource("WellBrush");
+                      BtnThemeCeramic.Foreground = !dark ? (Brush)FindResource("AccentBrush") : (Brush)FindResource("TextBrush");
+                      BtnThemeDark.Background = dark ? (Brush)FindResource("AccentSoftBrush") : (Brush)FindResource("WellBrush");
+                      BtnThemeDark.Foreground = dark ? (Brush)FindResource("AccentBrush") : (Brush)FindResource("TextBrush");
+                      ShowToast(dark ? "Dark theme enabled" : "Ceramic theme enabled");
+                  }
+
+                  private void OnSaveDeviceName(object sender, RoutedEventArgs e)
+                  {
+                      string name = (TxtDeviceNameInput.Text ?? "").Trim();
+                      if (string.IsNullOrEmpty(name)) { ShowToast("Enter a device name"); return; }
+                      _engine.DeviceName = name;
+                      TxtHeaderDevice.Text = name;
+                      ShowToast("Device name saved");
+                  }
+
+                  private void OnOpenSaveFolder(object sender, RoutedEventArgs e)
+                  {
+                      try { Process.Start(new ProcessStartInfo { FileName = _engine.SaveFolder, UseShellExecute = true }); }
+                      catch { ShowToast("Saved in Downloads\\OnlyShare"); }
+                  }
+
+                  private void OnShowPrivacy(object sender, RoutedEventArgs e)
+                  {
+                      TxtLegalTitle.Text = "Privacy Policy";
+                      TxtLegalBody.Text =
+                          "Effective Date: December 2026 • NB PROJECT\n\n" +
+                          "1. 100% Offline Local Transfer\n" +
+                          "Only Share for Windows transfers files and text directly between devices over your local Wi-Fi or Hotspot network. No files, filenames, or personal data are uploaded to external cloud servers.\n\n" +
+                          "2. No Account & Zero Tracking\n" +
+                          "No sign-in, telemetry, analytics SDKs, or third-party trackers are included in Only Share. All received files are saved locally in your Downloads\\OnlyShare folder.\n\n" +
+                          "3. Network Access\n" +
+                          "Local network ports (TCP 8988, UDP 8989, UDP 8990) are used strictly for peer discovery, high-speed local transfers, and two-way cancellation.\n\n" +
+                          "Contact: nbprojects98@gmail.com";
+                      OverlayLegal.Visibility = Visibility.Visible;
+                  }
+
+                  private void OnShowTerms(object sender, RoutedEventArgs e)
+                  {
+                      TxtLegalTitle.Text = "Terms of Service";
+                      TxtLegalBody.Text =
+                          "Last Updated: December 2026 • NB PROJECT\n\n" +
+                          "1. Acceptance of Terms\n" +
+                          "By using Only Share for Windows developed by NB PROJECT, you agree to these Terms of Service.\n\n" +
+                          "2. User Responsibility\n" +
+                          "You are solely responsible for all files and messages you transfer. Always verify the sender before accepting any incoming file transfer.\n\n" +
+                          "3. Disclaimer\n" +
+                          "Only Share is provided AS IS without warranties of any kind. NB PROJECT is not liable for data loss, hardware incompatibility, or network interruptions. Always maintain backups of important files.\n\n" +
+                          "Contact: nbprojects98@gmail.com";
+                      OverlayLegal.Visibility = Visibility.Visible;
+                  }
+
+                  private void OnCloseLegal(object sender, RoutedEventArgs e) => OverlayLegal.Visibility = Visibility.Collapsed;
+
+                  private void OnCopyEmail(object sender, RoutedEventArgs e)
+                  {
+                      try { Clipboard.SetText("nbprojects98@gmail.com"); ShowToast("Support email copied"); } catch { }
+                  }
+
+                  private TextBlock MakeMutedText(string text)
+                  {
+                      return new TextBlock
+                      {
+                          Text = text,
+                          FontSize = 13,
+                          Foreground = (Brush)FindResource("MutedBrush"),
+                          TextWrapping = TextWrapping.Wrap,
+                          TextAlignment = TextAlignment.Center,
+                          Margin = new Thickness(10, 24, 10, 24)
+                      };
+                  }
+
+                  private static string FormatEta(double sec)
+                  {
+                      if (double.IsNaN(sec) || double.IsInfinity(sec) || sec <= 0) return "0s";
+                      if (sec < 60) return Math.Ceiling(sec) + "s";
+                      return $"{(int)(sec / 60)}m {(int)Math.Ceiling(sec % 60)}s";
+                  }
+
+                  private static string GuessMime(string ext)
+                  {
+                      ext = (ext ?? "").ToLowerInvariant();
+                      if (ext == ".apk") return "application/vnd.android.package-archive";
+                      if (ext == ".mp4" || ext == ".mkv" || ext == ".mov") return "video/mp4";
+                      if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+                      if (ext == ".png") return "image/png";
+                      if (ext == ".mp3") return "audio/mpeg";
+                      if (ext == ".pdf") return "application/pdf";
+                      if (ext == ".zip") return "application/zip";
+                      return "application/octet-stream";
+                  }
+
+                  private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
+                  {
+                      _engine.Dispose();
+                  }
+              }
+          }
+          WIN_EOF
+
+      - name: Publish Windows Single-File EXE
+        run: dotnet publish winapp/OnlyShareWin.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o winapp/out
+
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnlyShare-Windows-EXE
+          path: winapp/out/OnlyShare.exe
