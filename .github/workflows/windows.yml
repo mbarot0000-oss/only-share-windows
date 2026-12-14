@@ -2957,7 +2957,7 @@ jobs:
 
           # Jab Microsoft Partner Center se Product Identity mile, sirf ye 3 lines update karein:
           $IDENTITY_NAME     = "NBPROJECT.OnlyShare"
-          $PUBLISHER_ID      = "CN=NBPROJECT"
+          $PUBLISHER_ID      = "CN=FBF3AB3F-D581-48AD-AC92-2158E598F05C"
           $PUBLISHER_DISPLAY = "NB PROJECT"
           $APP_VERSION       = "1.0.0.0"
 
